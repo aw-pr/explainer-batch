@@ -55,6 +55,7 @@ The file must match this shape exactly:
 - `status` must be `"pass"` if all acceptance criteria are met, `"fail"` if the work cannot be completed, or `"partial"` if some deliverables are missing or criteria unmet.
 - `deliverables` must list every file you created or modified (relative paths from repo root).
 - `notes` is used verbatim in the stall marker when `status=fail`, so be specific about what blocked you.
+- If this dispatch shows a "Prior lessons" block and you actually used one of its lessons, add a line of its own inside `notes` reading `USED-LESSON: P-YYYYMMDD-xxxx`, one line per lesson used. Omit it when you did not use one; it is optional and changes no status. Report only IDs shown to you in this dispatch.
 
 ## Step 7: Return a summary
 

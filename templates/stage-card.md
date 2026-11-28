@@ -22,7 +22,10 @@ Dispatch happens in an ephemeral worktree cut from the base branch (`git worktre
 - **Verifier effort:** <<low|medium|high (xhigh or max needs an Effort approved line). Optional. Honoured by the Claude and Codex CLI routes, the Claude SDK route, and every verifier panel member. Omit to leave each route on its default.>>
 - **Requires GUI:** <<true if any role must drive a browser, screenshot, or otherwise reach the window server; omit otherwise. Codex roles are sandboxed and every browser aborts at NSApplication init without this, headless included. It grants that agent full machine access, so declare it only when the acceptance criteria genuinely need it.>>
 - **Requires network:** <<true if any role must reach the network from a shell command it runs, for example a stage whose deliverable is itself an agent session; omit otherwise. Codex roles run under workspace-write, which denies the socket: an agent session started without this dies on "Unable to connect to API (FailedToOpenSocket)" before its first tool call. Unlike Requires GUI this keeps the filesystem sandbox and opens only the socket, so prefer it whenever the network is all that is missing.>>
-- **Requires agent home:** <<true if a role spawns an agent session that needs to write under the Claude home directory, for example the per-session directory Claude Code creates at startup; omit otherwise. Reads of $HOME are already permitted, so this grants write access only, to that one directory, and the sandbox mode is unchanged. Without it an SDK session dies on "EPERM ... mkdir '~/.claude/session-env/<session-id>'".>>
+- **Requires agent home:** <<true if a role spawns an agent session that needs to write under the Claude home directory, for example the per-session directory Claude Code creates at startup; omit otherwise. Reads of $HOME are already permitted, so this grants write access only, to the `session-env` directory inside it, and the sandbox mode is unchanged. Without it an SDK session dies on "EPERM ... mkdir '~/.claude/session-env/<session-id>'".>>
+<!-- Add `- **Worktree dependencies:** local-copy` under Metadata when the
+worker and verifier need a private copy of the subscriber's node_modules.
+Omit it to use the usual worktree setup. -->
 - **Verifier panel:** false
 - **Recovery attempts:** 3
 - **Recovery attempt:** 1
@@ -42,19 +45,41 @@ no other stage is pending or in_progress. An unmet gate does not prevent the
 card being queued and does not change its pending status.
 
 For an explicit landed-code prerequisite graph, use `Depends on` instead of a
-Gate. List full stage IDs in queue order. Dependency cards must use serial
-dispatch and cannot also declare a Gate or Path claims:
+Gate. List full stage IDs in queue order. A dependency card cannot also
+declare a Gate. It declares serial dispatch with no Path claims, or opts in to
+overlap with `Dispatch: pipeline` and Path claims; any other combination is
+refused at queue time. Two adjacent siblings with the same Depends on set that
+both opt in may overlap once their prerequisites have landed and while the base
+still sits at the first sibling's dispatch tip. The first then lands first: the
+second is held while the first is unresolved or awaiting integration, never
+lands with a file the first changed, and is released if the first fails.
+Siblings that edit the same file stay serial:
 
     - **Depends on:** 21-backend, 22-frontend
     - **Dispatch:** serial
 
+    - **Depends on:** 20-schema
+    - **Dispatch:** pipeline
+    - **Path claims:** docs/frontend.md
+
 Required dispatch metadata. Every card must choose exactly how it dispatches:
-declare Path claims for pairing eligibility, or declare serial dispatch. Use
+declare Path claims for pairing eligibility, or declare serial dispatch. Write
+at most one line beginning `- **Dispatch` anywhere in the card, examples and
+fenced blocks included; a card with two is refused. On a dependency card its
+value is exactly `serial` or `pipeline`. Every pipeline pair, with or without
+prerequisites, lands head first as described above. Use
 comma-separated repo-relative file or directory paths; add-stage refuses
 absolute paths, dot segments and empty entries at queue time:
 
     - **Path claims:** scripts/report.sh, docs/report.md
     - **Dispatch:** serial
+
+For a card expected to hand back to the orchestrator for preparation or restack
+of a successor after landing, add this optional line under Metadata:
+
+    - **Landing action:** queue-successor
+
+Omit the line for ordinary landings and planned automatic progression.
 -->
 - **Pairing rationale:** <<why-this-worker-verifier-pair>>
 <!--
@@ -103,7 +128,7 @@ Each criterion names the seat that judges it and the command that produces its e
 ## Contract test
 
 <!--
-Optional but recommended for any stage with executable acceptance. Before dispatch, the orchestrator writes the assertions from the card's intent, freezes them between the AUTOMETTA-CONTRACT-BEGIN/END markers, and records their digest on the card before it is queued. The BEGIN marker in the test file names this card (card=<path-to-this-card>). The worker makes the assertions pass and must not edit the frozen block. The verifier rejects any assertion change whose digest differs from the value recorded below. Leave the whole section as "None" for prose-only or throwaway stages. See docs/dispatch-contract.md (Contract tests). -->
+Required for any stage with executable acceptance (see the autometta-oracle skill). Before dispatch, the orchestrator writes the assertions from the card's intent, freezes them between the AUTOMETTA-CONTRACT-BEGIN/END markers, and records their digest on the card before it is queued. The BEGIN marker in the test file names this card (card=<path-to-this-card>). The worker makes the assertions pass and must not edit the frozen block. The verifier rejects any assertion change whose digest differs from the value recorded below. Leave the whole section as "None" only for a prose-only, throwaway or exploratory stage, and say why in its Surfacing concern. See docs/dispatch-contract.md (Contract tests). -->
 
 - **Test file:** <<contract-test-path-or-None>>
 - **Assertions digest:** <<sha256-of-frozen-block-or-None>>
