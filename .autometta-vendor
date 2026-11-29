@@ -1,7 +1,7 @@
 # Autometta vendor stamp. Refresh with: autometta refresh-repo .
 source_repo: autometta
-vendored_from: acb4d9d
-vendored_at: 2026-11-28
+vendored_from: 27dd16a
+vendored_at: 2026-11-29
 file: templates/worker-prompt.md
 file: templates/verifier-prompt.md
 file: templates/orchestrator-checklist.md

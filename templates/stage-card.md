@@ -116,6 +116,10 @@ All files listed here must be created or modified. Paths are relative to repo ro
 
 <<list-of-hard-constraints>>
 
+<!-- For a setting the operator expects to tune after landing, name the setting,
+its acceptance value, operator-approved range and units, and the regression
+command that must still pass. See “Tuning after landing” in docs/dispatch-contract.md. -->
+
 ## Acceptance criteria
 
 The verifier will check each of these. Failure of any one is a failure of the stage.

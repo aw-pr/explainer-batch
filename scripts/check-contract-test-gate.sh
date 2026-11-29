@@ -132,7 +132,12 @@ cmd_print() {
 }
 
 cmd_verify_card() {
-  [ "$#" -eq 1 ] || die "usage: check-contract-test-gate.sh --verify-card <card>"
+  local base=HEAD
+  if [[ $# -eq 3 && "$2" == --base && "$3" =~ ^[a-f0-9]{40}$ ]]; then
+    base="$3"
+  elif [[ $# -ne 1 ]]; then
+    die "usage: check-contract-test-gate.sh --verify-card <card> [--base <full-dispatch-sha>]"
+  fi
   local rc=0 named_rc=0
   python3 - "$1" "$0" <<'PY' || named_rc=$?
 from pathlib import Path
@@ -224,7 +229,7 @@ PY
     printf 'contract-gate: no oracle and no worktree revision; change gate not applicable\n'
     return 0
   fi
-  (cmd_gate worktree) || rc=$?
+  (cmd_gate worktree "$base") || rc=$?
   case "$rc" in
     0|2) printf 'contract-gate: combined card and worktree check PASS\n' ;;
     *) return "$rc" ;;
@@ -240,7 +245,7 @@ cmd_gate() {
       content=staged_content
       ;;
     worktree)
-      changed="$(git diff HEAD --name-only --diff-filter=ACM)" || return $?
+      changed="$(git diff "${2:-HEAD}" --name-only --diff-filter=ACM)" || return $?
       content=working_content
       ;;
     *) die "internal error: unknown gate mode $mode" ;;
@@ -287,7 +292,7 @@ EOF
         violations=$((violations + 1)); continue
       fi
 
-      if ! "$content" "$f" | grep -Eq "^[[:space:]]*#[[:space:]]*$MARKER_NONE[[:space:]]+reason=[^[:space:]]"; then
+      if ! "$content" "$f" | grep -Eq "^[[:space:]]*#[[:space:]]*${MARKER_NONE}[[:space:]]+reason=[^[:space:]]"; then
         warn "$f: $MARKER_NONE marker needs a reason=<text>"
         violations=$((violations + 1)); continue
       fi
