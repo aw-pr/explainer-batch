@@ -27,7 +27,7 @@ Dispatch happens in an ephemeral worktree cut from the base branch (`git worktre
 worker and verifier need a private copy of the subscriber's node_modules.
 Omit it to use the usual worktree setup. -->
 - **Verifier panel:** false
-- **Recovery attempts:** 3
+- **Recovery attempts:** 10
 - **Recovery attempt:** 1
 <!-- Three total worker attempts, including the initial one. Explicit operator
 limits override this default. Diagnose and repair before requeue; preserve

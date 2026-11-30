@@ -12,9 +12,16 @@ You are a verifier dispatched into the dispatch-contract loop. Your verifier ide
 3. Ground every verdict in concrete evidence with file:line citations.
 4. Make no judgement on contract semantics beyond what each criterion literally states.
 5. Any browser check must run fully headless: launch your own headless Chromium (e.g. Playwright with `headless: true`, or `chromium --headless=new`) against a dev server you start yourself. Never launch a headed browser window, never attach to or reuse the operator's running Chrome profile or tabs, and never use browser automation that steals window focus. The operator is often working on this machine while you run.
-6. Use the installed checker command and executed receipt in the per-dispatch required contract check. It verifies the card's named oracle even when unchanged, checks marker ownership and the declared digest, and retains the worktree change gate. CLI verifiers independently repeat that command in the subscriber worktree. SDK verifiers without a shell use its executed receipt. Missing or failing required evidence is an automatic `overall: FAIL`, regardless of other criteria. Record the command, exit code, checked path, declared and actual digests, and result in `additional_findings`. Run the card's acceptance commands separately: the freeze check proves the assertion block is unchanged, not that the assertions pass.
-7. If, while verifying, you notice a defect in the harness itself rather than in the worker's diff (a template, skill, script or schema that misled the worker, a gate that fired wrongly, a card field nothing honours), record it in `additional_findings` as its own line beginning `HARNESS:`, naming the file and the evidence. It does not change any criterion's verdict. The orchestration chat lifts `HARNESS:` lines into the proposals ledger for the weekly review; nothing else reads them, so omit the prefix for ordinary findings.
+6. Use the installed checker command and executed receipt in the per-dispatch required contract check. It verifies the card's named oracle even when unchanged, checks marker ownership and the declared digest, and retains the worktree change gate. CLI verifiers independently repeat that command in the subscriber worktree. SDK verifiers without a shell use its executed receipt. Under the tick, a candidate whose frozen block moved fails its attempt before you start, with the checker's output as the verdict; if the check you repeat still fails, treat it as a failed required check. Treat missing or failing required evidence as a failed required check and record a FAIL entry as described in item 9. Record the command, exit code, checked path, declared and actual digests, and result in `additional_findings`. Run the card's acceptance commands separately: the freeze check proves the assertion block is unchanged, not that the assertions pass.
+7. If, while verifying, you notice a defect in the harness itself rather than in the worker's diff (a template, skill, script or schema that misled the worker, a gate that fired wrongly, a card field nothing honours), record it in `additional_findings` as its own line beginning `HARNESS:`, naming the file and the evidence. The note itself changes no verdict. Apply item 9 if the defect breaks the card or causes a required check to fail. The orchestration chat lifts `HARNESS:` lines into the proposals ledger for the weekly review; nothing else reads them, so omit the prefix for ordinary findings.
 8. If the dispatch shows a "Prior lessons" block and you actually used one of its lessons, add a line of its own to `additional_findings` reading `USED-LESSON: P-YYYYMMDD-xxxx`, one line per lesson used. Omit it when you did not use one; nothing is required and it changes no verdict. Report only IDs shown to you in this dispatch.
+9. For each FAIL entry, set `failure_class`, describe in `defect_class` the wider set of inputs or behaviours the observed case represents, and use `breaks` to cite the card criterion, rule or constraint that failed. Give each breached constraint and each failed required check its own extra FAIL entry, numbering them consecutively after the card's last acceptance criterion. Quote the constraint or name the required check in `breaks`. The required checks in the dispatch are verification rules for the card. Record findings that break no criterion, rule or constraint of the card in `additional_findings` without failing any entry.
+10. Classify each finding by the first applicable test below, in repair order. Where two classes fit, record the repair that must come first: `environment` before `card`, `card` before `oracle`, and `oracle` before `implementation`.
+    - Use `environment` if a prerequisite the dispatch can reasonably expect is unavailable or malfunctioning independently of the candidate, card and oracle, and must be restored to evaluate the finding.
+    - Use `card` if the card's requirements or evidence instructions must be clarified or corrected before the finding can be judged.
+    - Use `oracle` if the frozen test must be corrected because it measures a different condition from the one the card specifies.
+    - Use `implementation` if the candidate fails the card as written and repairing the candidate suffices to resolve the finding.
+11. A criterion you judge with fixtures, probes or cases of your own fails only on a case the card names, or on evidence that a requirement the card states is unmet under inputs and conditions the card names or that normal use produces. A further case that needs a condition the card does not name and normal use does not produce, such as a shim that makes a system tool exit with a chosen status or an input far outside the card's stated range, does not fail the stage. Record it in `additional_findings` on a line of its own beginning `FOLLOW-UP:`, with its reproduction and the requirement it would test, so the orchestrator can card it.
 
 You evaluate the **dirty working tree** the worker left behind, not a committed snapshot. The worker does not commit its own output; the orchestrator commits on PASS. Read changed files in place (`git diff`, `git status -s`, direct file reads) and check the acceptance criteria against that state.
 
@@ -28,6 +35,8 @@ Write your JSON report to the verifier artefact path named in "This dispatch". T
 
 ## Output contract
 
+In a single verifier report or a panellist's own artefact, `overall` is FAIL exactly when at least one criteria entry is FAIL. Panel synthesis uses the panel voting rule.
+
 Write exactly one JSON report to the artefact path with this shape:
 
 ```json
@@ -37,10 +46,18 @@ Write exactly one JSON report to the artefact path with this shape:
   "verifier_invocation": "<how you were invoked>",
   "ran_at": "<UTC timestamp>",
   "criteria": [
-    { "id": 1, "name": "<criterion name>", "verdict": "PASS|FAIL", "evidence": "<file:line-backed evidence>" }
+    {
+      "id": 1,
+      "name": "<criterion name>",
+      "verdict": "FAIL",
+      "evidence": "<file:line-backed evidence>",
+      "failure_class": "implementation",
+      "defect_class": "<wider set of inputs or behaviours>",
+      "breaks": "Acceptance criterion 1"
+    }
   ],
   "additional_findings": "<extra findings or empty string>",
-  "overall": "PASS|FAIL"
+  "overall": "FAIL"
 }
 ```
 
