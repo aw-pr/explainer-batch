@@ -452,6 +452,42 @@ test('style lint reads v2 pills, list bodies, tables and takeaways', () => {
   ], { citationKnown: true }), /date_created|slug|metadata|publication_date|references|charts\[/i);
 });
 
+test('quantity claims bind sign, unit and comparator to one evidence occurrence', () => {
+  const unsupported = (claim: string, evidence: string, table?: string[][]): string[] => {
+    const wire = article();
+    wire.hero.headline = claim;
+    wire.sections[0].paragraphs = [evidence];
+    wire.sections[1].paragraphs = ['Planning is separate.'];
+    if (table) wire.sections[1].table = { caption: 'Results', columns: ['Case', 'Value'], rows: table, source: null };
+    return lintStyle(wire).filter(i => i.check === 'number-not-in-body').map(i => i.message);
+  };
+  assert.deepEqual(unsupported('Ranges of 16-64% hold for GPT-4', 'Ranges of 16-64% hold for GPT-4.'), []);
+  assert.deepEqual(unsupported('Gain was 20%', 'Gain was 20% vs Beta.'), []);
+  assert.deepEqual(unsupported('Coverage fell 20%', 'Coverage changed by -20%.'), []);
+  assert.deepEqual(unsupported('Latency was 20 seconds', 'Latency was 20 s.'), []);
+  assert.deepEqual(unsupported('It served 2,400 users', 'Users', [['A', '2400']]), []);
+  assert.deepEqual(unsupported('Gain was 20% vs alpha.', 'Gain was 20% vs Alpha.'), []);
+  assert.equal(unsupported('Change was +20%', 'Change was 20%.').length, 1);
+  assert.equal(unsupported('Gain was 20% vs Alpha', 'Gain was 20%.').length, 1);
+  assert.equal(unsupported('Latency was 20 ms', 'Time', [['A', '20']]).length, 1);
+  const [message, ...rest] = unsupported('From 3 ms to 4% across 5 runs', 'We ran 5 runs.');
+  assert.deepEqual(rest, []);
+  assert.match(message, /^Unsupported quantity: 3 ms; 4%\. /);
+  assert.match(message, /\bRemove the unsupported claim\b/);
+  assert.match(message, /Keep the body unchanged/);
+  assert.doesNotMatch(message, /Change this text to a number/i);
+});
+
+test('pill text quantities need matching body evidence', () => {
+  const wire = article();
+  wire.top_block = { kind: 'pills', pills: [{ lead: 'Audit', text: 'Took 91 ms' }, { lead: 'Policy', text: 'Limits execution' }] };
+  wire.sections[0].paragraphs = ['Audit took 90 ms.'];
+  const issues = lintStyle(wire).filter(i => i.check === 'number-not-in-body');
+  assert.deepEqual(issues.map(i => i.path), ['top_block.pills[0].text']);
+  wire.sections[0].paragraphs = ['Audit took 91 ms.'];
+  assert.equal(lintStyle(wire).some(i => i.check === 'number-not-in-body'), false);
+});
+
 test('destination copy failures preserve atomic output and review copies are skipped', async () => {
   const staging = path.join(temporary, 'website', 'explainers-new');
   fs.rmSync(staging, { recursive: true, force: true });

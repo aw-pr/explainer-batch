@@ -174,15 +174,84 @@ function bannedPhrases(s: string): string[] {
   return [...new Set(found)];
 }
 
-function numbersIn(s: string): string[] {
-  const text = stripTags(s).replace(/&#?\w+;/g, ' ');
-  return (text.match(/\d+(?:,\d{3})*(?:\.\d+)?/g) ?? []).map((n) => n.replace(/,/g, ''));
+interface Quantity {
+  written: string;
+  value: string;
+  sign: '+' | '-' | null;
+  unit: string;
+  comparator: string | null;
 }
 
-function bodyNumbers(j: Obj): Set<string> {
-  const numbers = new Set<string>();
+const UNIT_SPELLINGS: Record<string, string[]> = {
+  '%': ['%', 'percent', 'per cent', 'pct'],
+  pp: ['pp', 'percentage points', 'percentage point', 'pts'],
+  x: ['x', '×', 'times', 'fold'],
+  ns: ['ns', 'nanoseconds', 'nanosecond'],
+  'µs': ['µs', 'μs', 'us', 'microseconds', 'microsecond'],
+  ms: ['ms', 'msec', 'milliseconds', 'millisecond'],
+  s: ['s', 'sec', 'secs', 'seconds', 'second'],
+  min: ['min', 'mins', 'minutes', 'minute'],
+  h: ['h', 'hr', 'hrs', 'hours', 'hour'],
+  day: ['days', 'day'],
+  week: ['weeks', 'week'],
+  month: ['months', 'month'],
+  year: ['years', 'year'],
+  k: ['k', 'thousand'],
+  m: ['m', 'mn', 'million'],
+  b: ['b', 'bn', 'billion'],
+  t: ['t', 'tn', 'trillion'],
+  ...Object.fromEntries(['k', 'm', 'g', 't', 'p'].flatMap((p) => [
+    [`${p}b`, [`${p}b`, `${p}ib`]],
+    [`${p}b/s`, [`${p}b/s`, `${p}ib/s`, `${p}bps`]],
+    [`${p}flops`, [`${p}flops`]],
+  ])),
+  flops: ['flops'],
+  hz: ['hz'],
+  khz: ['khz'],
+  mhz: ['mhz'],
+  ghz: ['ghz'],
+  w: ['w', 'watts'],
+  kw: ['kw'],
+  mw: ['mw'],
+  kwh: ['kwh'],
+};
+
+const UNIT_OF = new Map(Object.entries(UNIT_SPELLINGS).flatMap(([unit, spellings]) => spellings.map((s) => [s, unit])));
+const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+const UNIT_PATTERN = [...UNIT_OF.keys()].sort((a, b) => b.length - a.length).map(escapeRegExp).join('|');
+const QUANTITY = new RegExp(
+  `(?:(?<![\\p{L}\\p{N}_.,)])([+\\-\\u2212]))?([$£€])?(\\d+(?:,\\d{3})*(?:\\.\\d+)?)`
+  + `(?:(?:\\s+|-)?(${UNIT_PATTERN})(?![\\p{L}\\p{N}]))?`,
+  'giu',
+);
+const COMPARATOR = /\s+vs\.?\s+([\p{L}\p{N}][\p{L}\p{N}_-]*(?:\.[\p{L}\p{N}]+)*)/uy;
+
+function quantitiesIn(s: string): Quantity[] {
+  const text = stripTags(s).replace(/&#?\w+;/g, ' ');
+  return [...text.matchAll(QUANTITY)].map((m) => {
+    COMPARATOR.lastIndex = (m.index ?? 0) + m[0].length;
+    const comparator = COMPARATOR.exec(text);
+    const suffix = m[4] ? UNIT_OF.get(m[4].toLowerCase()) ?? m[4].toLowerCase() : '';
+    return {
+      written: comparator ? `${m[0]}${comparator[0].replace(/\s+/g, ' ')}` : m[0],
+      value: m[3].replace(/,/g, ''),
+      sign: m[1] === '+' ? '+' : m[1] ? '-' : null,
+      unit: `${m[2] ?? ''}${suffix}`,
+      comparator: comparator ? comparator[1].toLowerCase() : null,
+    };
+  });
+}
+
+/** A claim is supported by an occurrence with the same value and unit, and the same sign and comparator when the claim states them. */
+const supports = (evidence: Quantity, claim: Quantity): boolean => evidence.value === claim.value
+  && evidence.unit === claim.unit
+  && (claim.sign === null || evidence.sign === claim.sign)
+  && (claim.comparator === null || evidence.comparator === claim.comparator);
+
+function bodyQuantities(j: Obj): Quantity[] {
+  const quantities: Quantity[] = [];
   const take = (value: unknown): void => {
-    if (typeof value === 'string') numbersIn(value).forEach((n) => numbers.add(n));
+    if (typeof value === 'string') quantities.push(...quantitiesIn(value));
   };
   asArray(j['sections']).forEach((section) => {
     if (!isObj(section)) return;
@@ -203,7 +272,7 @@ function bodyNumbers(j: Obj): Set<string> {
       asArray(table['rows']).forEach((row) => asArray(row).forEach(take));
     }
   });
-  return numbers;
+  return quantities;
 }
 
 function numberIssues(j: Obj): StyleIssue[] {
@@ -212,19 +281,24 @@ function numberIssues(j: Obj): StyleIssue[] {
   claims.push(['hero.headline', hero['headline']]);
   const top = isObj(j['top_block']) ? j['top_block'] : {};
   asArray(top['pills']).forEach((pill, i) => {
-    if (isObj(pill)) claims.push([`top_block.pills[${i}].lead`, pill['lead']]);
+    if (!isObj(pill)) return;
+    claims.push([`top_block.pills[${i}].lead`, pill['lead']]);
+    claims.push([`top_block.pills[${i}].text`, pill['text']]);
   });
 
-  const body = bodyNumbers(j);
+  const body = bodyQuantities(j);
   const issues: StyleIssue[] = [];
   for (const [path, value] of claims) {
     if (typeof value !== 'string') continue;
-    const missing = [...new Set(numbersIn(value))].filter((n) => !body.has(n));
-    if (missing.length === 0) continue;
+    const unsupported = quantitiesIn(value).filter((claim) => !body.some((evidence) => supports(evidence, claim)));
+    if (unsupported.length === 0) continue;
+    const written = [...new Set(unsupported.map((q) => q.written))];
     issues.push({
       check: 'number-not-in-body',
       path,
-      message: `${missing.join(', ')} does not appear in the body or its tables. Change this text to a number the body already states; do not add a number to the body.`,
+      message: `Unsupported quantity: ${written.join('; ')}. No section text or table states it with the same sign, unit and comparator. `
+        + 'Remove the unsupported claim from this field, or reword the field without that quantity. '
+        + 'Keep the body unchanged, and do not put a different figure from the body in its place.',
     });
   }
   return issues;
