@@ -120,6 +120,122 @@ function exchangedRows(
   return [];
 }
 
+interface HeaderCell {
+  text: string;
+  start: number;
+  end: number;
+}
+
+const UNIT_ALIASES: Record<string, string> = {
+  '$': 'usd', 'us$': 'usd', usd: 'usd', dollar: 'usd', dollars: 'usd',
+  '€': 'eur', eur: 'eur', euro: 'eur', euros: 'eur',
+  '£': 'gbp', gbp: 'gbp',
+  '%': '%', percent: '%', 'per cent': '%', pct: '%',
+};
+
+function headerCells(line: string): HeaderCell[] {
+  return [...line.matchAll(/\S+(?:[ ]\S+)*/g)].map(match => ({
+    text: match[0],
+    start: match.index ?? 0,
+    end: (match.index ?? 0) + match[0].length,
+  }));
+}
+
+function bracketedUnit(text: string | undefined): string | undefined {
+  return text?.match(/[([]\s*([^)\]]+?)\s*[)\]]/)?.[1];
+}
+
+function normaliseUnit(unit: string | undefined): string | undefined {
+  const text = unit?.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!text) return undefined;
+  return UNIT_ALIASES[text] ?? text;
+}
+
+// Units must agree when stated; a unit on only one side cannot be confirmed and so is incompatible.
+function unitsCompatible(axis: string | undefined, column: string | undefined): boolean {
+  return normaliseUnit(axis) === normaliseUnit(column);
+}
+
+function nearestCell(token: NumberToken, cells: HeaderCell[]): HeaderCell | undefined {
+  const end = token.column + token.text.length;
+  const centre = (token.column + end) / 2;
+  // Larger overlap wins; without overlap the smaller gap wins; ties go to the nearer centre.
+  const distance = (cell: HeaderCell): [number, number] => [
+    Math.max(token.column, cell.start) - Math.min(end, cell.end),
+    Math.abs(centre - (cell.start + cell.end) / 2),
+  ];
+  let best: HeaderCell | undefined;
+  let bestScore: [number, number] | undefined;
+  for (const cell of cells) {
+    const score = distance(cell);
+    if (!bestScore || score[0] < bestScore[0] || (score[0] === bestScore[0] && score[1] < bestScore[1])) {
+      best = cell;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+// Each point must sit in one data row of the cited table, x in the x-axis column and y in the y-axis column.
+function scatterVerdict(
+  chart: ChartInput,
+  points: { x: number; y: number }[],
+  page: PageText,
+  caption: number,
+  region: Set<number>,
+  matchY: (value: number, token: NumberToken) => boolean,
+): SeriesMatch {
+  const coordinates = points.flatMap(point => [point.x, point.y]);
+  const fail = (reason: string, unmatched = coordinates): SeriesMatch => ({ pass: false, reason, unmatched });
+  const xLabel = chart.x.label;
+  const yLabel = chart.y?.label;
+  if (!xLabel?.trim() || !yLabel?.trim()) return fail('Table scatter needs axis labels naming its table columns');
+
+  const lines = [...region].filter(line => line !== caption).sort((a, b) => a - b);
+  const headers = lines.flatMap(line => {
+    const cells = headerCells(page.lines[line]);
+    const xCells = cells.filter(cell => labelMatches(cell.text, xLabel));
+    const yCells = cells.filter(cell => labelMatches(cell.text, yLabel));
+    return xCells.length === 1 && yCells.length === 1 && xCells[0] !== yCells[0]
+      ? [{ line, cells, xCell: xCells[0], yCell: yCells[0] }] : [];
+  });
+  if (headers.length === 0) return fail('Table scatter axes do not name distinct columns in one table header');
+
+  const xPercent = [chart.x.unit, xLabel].some(text => text?.includes('%'));
+  const matchX = (value: number, token: NumberToken): boolean =>
+    valueMatchesToken(value, token, { percentAxis: xPercent });
+  const blocks = headers.map((header, index) => {
+    const next = headers[index + 1]?.line ?? Infinity;
+    const rows = lines.filter(line => line > header.line && line < next);
+    const assigned = page.tokens.filter(token => rows.includes(token.line))
+      .map(token => ({ token, cell: nearestCell(token, header.cells) }));
+    const xTokens = assigned.filter(item => item.cell === header.xCell).map(item => item.token);
+    const yTokens = assigned.filter(item => item.cell === header.yCell).map(item => item.token);
+    const columnUnit = (cell: HeaderCell, tokens: NumberToken[]): string | undefined =>
+      bracketedUnit(cell.text) ?? (tokens.length > 0 && tokens.every(token => token.percent) ? '%' : undefined);
+    const compatible = unitsCompatible(chart.x.unit ?? bracketedUnit(xLabel), columnUnit(header.xCell, xTokens))
+      && unitsCompatible(chart.y?.unit ?? bracketedUnit(yLabel), columnUnit(header.yCell, yTokens));
+    return { compatible, xTokens, yTokens };
+  }).filter(block => block.compatible);
+  if (blocks.length === 0) return fail('Table scatter units are incompatible with the cited table columns');
+
+  const unmatched: number[] = [];
+  for (const point of points) {
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+      unmatched.push(point.x, point.y);
+      continue;
+    }
+    const xs = blocks.flatMap(block => block.xTokens.filter(token => matchX(point.x, token)));
+    const ys = blocks.flatMap(block => block.yTokens.filter(token => matchY(point.y, token)));
+    if (xs.some(x => ys.some(y => y.line === x.line))) continue;
+    if (xs.length === 0) unmatched.push(point.x);
+    if (ys.length === 0) unmatched.push(point.y);
+    if (xs.length > 0 && ys.length > 0) unmatched.push(point.x, point.y);
+  }
+  return unmatched.length === 0 ? { pass: true, tier: 'A', unmatched: [] }
+    : fail('Table scatter points do not pair x and y values in one row of the cited table', unmatched);
+}
+
 function normaliseText(text: string): string {
   return text.replace(/(\p{L})-[\t ]*\r?\n[\t ]*(?=\p{L})/gu, '$1').replace(/\s+/g, ' ').trim();
 }
@@ -145,6 +261,7 @@ export function matchSeries(
   const absent = (tokens: NumberToken[]): number[] => values.filter(value => !tokens.some(token => matches(value, token)));
   const tableId = captionId(ref, 'table');
   const figureId = captionId(ref, 'figure');
+  const scatter = kind === 'table' && series.values === undefined ? series.points : undefined;
   let firstFailure: SeriesMatch | undefined;
   let foundTable = false;
 
@@ -158,6 +275,9 @@ export function matchSeries(
       const caption = tableId === undefined ? -1 : page.lines.findIndex(line => captionPattern('table', tableId).test(line));
       if (caption < 0) {
         verdict = fail(`Table ${tableId ?? ref} not found`);
+      } else if (scatter) {
+        foundTable = true;
+        verdict = scatterVerdict(chart, scatter, page, caption, tableRegion(page, caption, tokens), matches);
       } else {
         foundTable = true;
         const region = tableRegion(page, caption, tokens);
