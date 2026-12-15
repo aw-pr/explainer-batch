@@ -88,3 +88,7 @@ Return changed paths, check results, route and failure evidence and remaining ga
 ## Family-specific notes
 
 None.
+
+## Recovery log
+
+- Fixer round 1, dispatched 2026-12-15T19:19:29Z on base 3a2b218073f1fd1bdd96cb17ba31f7fe9212458c. Fixed from 83fdad05b28d59557de4c6362f6d326d5cf7a756 (wip/52-subscription-only-attempt-1) in 9697a06d4edbeb56cfaa2b2c4cbf38ec250d227b. Admission inspects only the merged effective environment, so a paid credential declared in a dotenv file is invisible whenever the fill-only loader skips it (empty or set shell value, or a higher-priority dotenv entry).. Evidence in state/uat/52-subscription-only/fix/1/evidence.md.
