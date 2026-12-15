@@ -1,6 +1,6 @@
 # Explainer programme · 15 December 2026
 
-**Current status.** A and B landed on private dev through `10a3157`. C and D are prepared for review. No queue insertion, live generation, site release or migration follows from this plan.
+**Current status.** A and B landed on private dev through `10a3157`. C and D entered the overnight queue on 15 December. The first E cards cover offline evidence and figure handling. Use the controller state for actual progress. Live paper trials, site releases and archive conversion remain separate decisions.
 
 ## Next runs
 
@@ -71,6 +71,22 @@ Before concurrent runs, bind source digest, model, prompt, decision and assets t
 Before any relaxed default, add evidence checks for sign, unit, baseline versus delta, denominator and pill continuation. A sample of 20 people cannot substantiate 20% growth. Avoid replacing a disputed quantity with an unrelated body number. Keep valid technical terms such as “robust regression”. Test factual preservation through repair with original evidence available.
 
 ### E · Figures, charts and explanations
+
+The first five cards use synthetic data only. Their serial order and implementation boundaries follow. Check controller state before admitting or retrying work.
+
+| Card | Outcome | Depends on | First pair |
+|---|---|---|---|
+| 64 | Keep known row labels bound to their scores, retain historical fallback for unknown labels | Root | 1.6M |
+| 65 | Match scatter coordinates in the same table row and correct unit columns | 64 | 1.9M |
+| 66 | Read-only audit of stored articles against local PDF evidence | 64, 65 | 1.6M |
+| 67 | Use the original request source and honour explicit figure pins | 59 | 2.1M |
+| 68 | Refresh native v2 lead assets using deterministic embedded capture | 57, 67 | 2.1M |
+
+Four isolated GPT-6.3 Astra medium authors prepared 64, 65, 67 and 68. The parent prepared 66 on the same 5b8bc91 base. Typecheck, contract generation and 247 unit tests passed. Same seats, recovery policy, preparation trial and admission checks as C and D. C through E total 21.1M cache-inclusive first-pair tokens, 30.6M including the 9.5M recovery contingency. Allow 60 work ticks. Recheck quotas and actual headroom before additional starts.
+
+The audit is intentionally diagnostic. It must leave article files, the stored schema, chart eligibility and publication state alone. The table tests reproduce the earlier failure patterns using small synthetic rows. Review actual paper-level evidence separately before changing any enforcement. Keep the October migration parked. Graphviz and website rendering still require a coordinated decision across repos.
+
+#### After the evidence run
 
 Start with `docs/design/figure-locator.md` and `docs/design/chart-value-gate.md`, current dev and a licensed fixture set. Record failures by source type and label. Keep private papers outside the repository.
 
