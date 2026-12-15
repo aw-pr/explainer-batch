@@ -3,8 +3,8 @@ import path from 'path';
 import crypto from 'crypto';
 import type Anthropic from '@anthropic-ai/sdk';
 import {
-  readState, mergeBatch, mergeOpenAIFileCache, getBatchById, getLatestPendingBatchByProvider,
-  type BatchState, type RequestState,
+  readState, mergeBatch, insertBatchUnder, mergeOpenAIFileCache, getBatchById, getLatestPendingBatchByProvider,
+  type BatchState, type RequestState, type State,
 } from './state';
 import { buildSystemPrompt, buildUserInstruction } from './prompt';
 import { saveRawOutput, OUTPUT_DIR, locateLeadFigure } from './output';
@@ -214,7 +214,7 @@ function buildOpenAIInput(
   return content;
 }
 
-function requestToInputItem(customId: string, req: RequestState): InputItem {
+export function requestToInputItem(customId: string, req: RequestState): InputItem {
   const fallbackIsUrl = /^https?:\/\//i.test(req.input);
   const source = req.source ?? (
     fallbackIsUrl
@@ -1127,33 +1127,56 @@ async function runOpenAISync(batchId: string, items: InputItem[]): Promise<void>
   await exportSavedHtml(savedResults);
 }
 
-export async function runSync(provider: ProviderName, items: InputItem[]): Promise<string> {
+export type SyncModels = Pick<BatchState, 'model' | 'lane_model' | 'synthesis_model'>;
+
+/** The models a sync run started now would record, from the current configuration. */
+export function plannedSyncModels(provider: ProviderName): SyncModels & { lanes: boolean } {
+  const lanes = provider === 'openai' && useOpenAILanes();
+  const models = getModelConfig(provider);
+  return {
+    model: lanes ? models.laneModel : models.synthesisModel,
+    lane_model: lanes ? models.laneModel : undefined,
+    synthesis_model: models.synthesisModel,
+    lanes,
+  };
+}
+
+function localPdfSha256(item: InputItem): string | undefined {
+  if (item.source.kind !== 'local_pdf' || item.base64Data === undefined) return undefined;
+  return crypto.createHash('sha256').update(Buffer.from(item.base64Data, 'base64')).digest('hex');
+}
+
+/** A retry child: recorded with retryOf, inserted only if `guard` passes under the state lock. */
+export interface SyncRetry {
+  parentId: string;
+  guard: (state: State) => void;
+}
+
+export async function runSync(provider: ProviderName, items: InputItem[], retry?: SyncRetry): Promise<string> {
   const policy = activeSubscriptionPolicy();
   if (policy && policy.provider !== provider) {
     throw new Error(`Subscription sync was admitted for ${policy.provider}, not ${provider}.`);
   }
-  const claudeModels = getModelConfig('claude');
-  const openaiModels = getModelConfig('openai');
-  const lanesEnabled = useOpenAILanes();
+  const { lanes: lanesEnabled, ...models } = plannedSyncModels(provider);
   const id = `sync_${provider}_${Date.now()}`;
   const batchState: BatchState = {
     id,
     provider,
-    model: provider === 'openai'
-      ? (lanesEnabled ? openaiModels.laneModel : openaiModels.synthesisModel)
-      : claudeModels.synthesisModel,
-    lane_model: provider === 'openai' && lanesEnabled ? openaiModels.laneModel : undefined,
-    synthesis_model: provider === 'openai' ? openaiModels.synthesisModel : claudeModels.synthesisModel,
+    ...models,
     submitted_at: new Date().toISOString(),
     status: 'processing',
+    ...(policy ? { subscription_sync: true as const } : {}),
+    ...(retry ? { retryOf: retry.parentId } : {}),
     requests: {},
   };
 
   for (const item of items) {
+    const pdfSha256 = localPdfSha256(item);
     batchState.requests[item.customId] = {
       type: 'explainer',
       input: item.input,
       source: item.source,
+      ...(pdfSha256 ? { pdfSha256 } : {}),
       output: null,
       result: 'pending',
       error: null,
@@ -1183,7 +1206,11 @@ export async function runSync(provider: ProviderName, items: InputItem[]): Promi
     }
   }
 
-  mergeBatch(batchState);
+  if (retry) {
+    insertBatchUnder(batchState, retry.guard);
+  } else {
+    mergeBatch(batchState);
+  }
 
   if (provider === 'claude') {
     await runClaudeSync(id, items);

@@ -77,6 +77,8 @@ export interface RequestState {
     filePath?: string;
     cachedPdfPath?: string;
   };
+  /** Lowercase SHA-256 of the local PDF bytes read when a sync run started; absent on URLs and older rows. */
+  pdfSha256?: string;
   output: string | null;
   result: 'pending' | 'succeeded' | 'errored';
   error: string | null;
@@ -121,6 +123,10 @@ export interface BatchState {
   synthesis_batch_id?: string;
   submitted_at: string;
   status: 'processing' | 'ended';
+  /** True when the run started under an admitted subscription sync policy; absent on older and API runs. */
+  subscription_sync?: true;
+  /** Id of the run whose failed local PDFs this run retries. */
+  retryOf?: string;
   requests: Record<string, RequestState>;
 }
 
@@ -195,6 +201,20 @@ export function mergeBatch(batch: BatchState): void {
     } else {
       state.batches.push(batch);
     }
+  });
+}
+
+/**
+ * Adds a new batch only if `guard`, run against a fresh read under the same
+ * lock, does not throw; a throwing guard leaves the state file untouched.
+ */
+export function insertBatchUnder(batch: BatchState, guard: (state: State) => void): void {
+  transactLegacyState(state => {
+    guard(state);
+    if (state.batches.some(b => b.id === batch.id)) {
+      throw new Error(`Batch ${batch.id} already exists in state; refusing to replace it.`);
+    }
+    state.batches.push(batch);
   });
 }
 

@@ -5,11 +5,12 @@ import { getProviderFromArgs, isProviderName, parseOpenAIAuthMode, type Provider
 import { resolveFigureDataModel, resolveVisionModel, resolveVisionVerifyModel } from './model-config';
 import { resolveVisionProvider, visionAuthAvailable } from './vision';
 import { admitSubscriptionSync, installSubscriptionPolicy } from './sync-policy';
+import { retryFailedPdfs } from './retry';
 
 // Fill-only: never overrides a real shell export or an op-fetch injection.
 loadDotEnv();
 
-const COMMANDS = ['process', 'submit', 'poll', 'status'] as const;
+const COMMANDS = ['process', 'submit', 'poll', 'status', 'retry'] as const;
 type Command = typeof COMMANDS[number];
 
 function usage(): void {
@@ -20,6 +21,8 @@ Usage: npm run <command> [batch-id] [--provider claude|openai] [--sync]
   submit           Preprocess PDFs → submit batch only (returns batch ID, exits)
   poll [id]        Poll latest pending batch (or specific id) and save results when done
   status           Print status of all batches from state.json
+  retry SYNC_ID    Retry only the failed local PDFs of one ended subscription sync run, once,
+                   on the same subscription route. Needs an explicit --provider.
 
 Options:
   --provider claude|openai    Select provider (default: claude)
@@ -35,6 +38,8 @@ Examples:
                                                    Claude sync on OAuth (secure route)
   npm run process -- --provider openai             OpenAI API batch (OPENAI_API_KEY)
   npm run process -- --provider claude             Claude API batch (ANTHROPIC_API_KEY)
+  npm run retry -- --provider openai sync_openai_1765800000000
+                                                   Retry that run's failed local PDFs on the Codex login
 `);
 }
 
@@ -46,6 +51,36 @@ function parseCommandArgs(command: Command): { provider: ProviderName; batchId?:
   const batchId = command === 'poll' ? nonFlagArgs[0] : undefined;
   const syncMode = args.includes('--sync');
   return { provider, batchId, providerExplicit, syncMode };
+}
+
+function parseRetryArgs(): { provider: ProviderName; parentId: string } {
+  const args = process.argv.slice(3);
+  const flag = args.indexOf('--provider');
+  const raw = flag >= 0 ? args[flag + 1]?.toLowerCase() : undefined;
+  const rest = args.filter((_, index) => index !== flag && index !== flag + 1);
+  if (flag < 0 || args.lastIndexOf('--provider') !== flag || !raw || !isProviderName(raw)
+    || rest.length !== 1 || rest[0].startsWith('-')) {
+    throw new Error('Usage: npm run retry -- --provider claude|openai SYNC_ID (an explicit provider and exactly one sync run id).');
+  }
+  return { provider: raw, parentId: rest[0] };
+}
+
+function resolveVisionModels(): void {
+  if (visionAuthAvailable()) {
+    const visionProvider = resolveVisionProvider();
+    resolveVisionModel(visionProvider);
+    resolveVisionVerifyModel(visionProvider);
+    resolveFigureDataModel(visionProvider);
+  }
+}
+
+async function retry(): Promise<void> {
+  const { provider, parentId } = parseRetryArgs();
+  installSubscriptionPolicy(admitSubscriptionSync(provider, process.env, loadedDotEnvSources()));
+  resolveVisionModels();
+  console.log('\n── Retry failed PDFs ────────────────────────────');
+  const syncId = await retryFailedPdfs(provider, parentId);
+  console.log(`\nRetry run ID: ${syncId} (retryOf ${parentId})`);
 }
 
 function assertProviderAuth(provider: ProviderName, command: Command, syncMode: boolean): void {
@@ -91,6 +126,11 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
+  if (command === 'retry') {
+    await retry();
+    return;
+  }
+
   const parsed = parseCommandArgs(command);
 
   if (command === 'status') {
@@ -100,12 +140,7 @@ async function main(): Promise<void> {
 
   assertProviderAuth(parsed.provider, command, parsed.syncMode);
 
-  if (visionAuthAvailable()) {
-    const visionProvider = resolveVisionProvider();
-    resolveVisionModel(visionProvider);
-    resolveVisionVerifyModel(visionProvider);
-    resolveFigureDataModel(visionProvider);
-  }
+  resolveVisionModels();
 
   if (command === 'poll') {
     console.log('\n── Poll ─────────────────────────────────────────');

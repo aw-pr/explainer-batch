@@ -152,6 +152,7 @@ in a detached tmux session with a sanitised environment. If `op-fetch` or
 | `npm run poll -- <batch-id>` | Poll a specific batch by ID |
 | `npm run status` | Show all batches, per-request results, token counts |
 | `npm run process -- --sync` | Run synchronously on a subscription (no batch queue, never an API key) |
+| `npm run retry -- --provider claude\|openai <sync-id>` | Retry only the failed local PDFs of one ended subscription sync run, once (see [Retrying failed PDFs](#retrying-failed-pdfs)) |
 | `npm run export-html -- --input-dir output` | Re-render HTML from existing JSON (needs `WEBSITE_REPO`) |
 | `npm run render-html -- <json> [--out <html>]` | Render one explainer JSON to a standalone HTML file (needs `WEBSITE_REPO`) |
 | `npm run reextract -- <json> <pdf-or-url> [figure-label] [--caption "…"] [--alt "…"] [--page N]` | Still a v1 tool: it writes an inline `image` block and does not update a v2 `lead_figure` sidecar. Re-runs VLM figure extraction and patches the JSON in place |
@@ -291,6 +292,49 @@ figure, and never falls back to the API.
 above and `docs/SECURITY.md`.
 
 </details>
+
+## Retrying failed PDFs
+
+```bash
+npm run retry -- --provider openai sync_openai_1765800000000
+```
+
+`retry` re-runs only the papers that one subscription sync run recorded as
+failed, on the same subscription route, as a new child run. It needs an explicit
+`--provider` and exactly one sync run id, and passes the same admission check
+as `process --sync` before reading state. The boundaries:
+
+- **Eligible runs:** an `ended` sync run for the named provider, recorded as
+  admitted subscription sync (`subscription_sync: true`), with only local PDFs
+  and no OpenAI lanes. Unknown, still-processing, older unmarked, API, URL,
+  mixed URL-and-PDF and lane runs are refused with `RETRY_INELIGIBLE`, as is a
+  run with no failed paper.
+- **Selected papers:** only `errored` explainer rows with no saved article.
+  Saved articles, articles saved for review and articles whose staging or
+  mirror copy failed are never re-run. If any failed row lacks a recorded PDF
+  digest (`pdfSha256`, written from the bytes read when a sync run started),
+  the whole retry is refused rather than retrying the rest.
+- **Sources:** each recorded filename is resolved directly inside the
+  configured input directory; a path or symlink leading outside it is refused.
+  Every selected PDF is read and checked against its digest before any work
+  starts; a missing or changed file refuses the retry with
+  `RETRY_SOURCE_CHANGED`. Other files in `input/` and `urls.txt` are not read.
+  Claude is sent the checked bytes. The OpenAI Codex route is sent the file's
+  path and reads it when that paper runs, so do not edit `input/` during an
+  OpenAI retry.
+- **Settings:** the child reuses the recorded request ids and paper
+  directives (focus hint, figure pin, recreate directive), not today's
+  sidecars. A synthesis-model change or `OPENAI_USE_LANES` turned on since the
+  run refuses the retry; restore the recorded settings first.
+- **Once per run:** the child is recorded with `retryOf` under the state lock
+  before any model call. A second retry of the same run, including after a
+  crash that left the child `processing`, exits with `RETRY_ALREADY_STARTED`.
+  The original run is never modified; use `npm run status` to see both.
+
+Every refusal exits 1 before any model call or state write. The child then
+runs through the normal sync path, with per-paper checkpoints, delivery and
+the cost summary. Retry never resubmits API batches or URLs and never runs on
+its own.
 
 ## How it works
 
