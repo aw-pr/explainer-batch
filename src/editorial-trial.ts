@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { ExplainerV2 } from '../contract/explainer-v2';
 import { finalizeResult, type FinalizeContext } from './finalize';
-import { checkResult, type NormalizedResult, type TokenUsage } from './llm-contract';
+import { checkResult, type NormalizedResult, type ProviderId, type Route, type TokenUsage } from './llm-contract';
 import type { persistArtefact } from './output';
 import { buildSystemPrompt, type SystemPromptStyle } from './prompt';
 
@@ -23,6 +23,7 @@ export interface CompareOptions {
   date: string;
   generate: (request: TrialRequest) => Promise<NormalizedResult>;
   labels: readonly string[];
+  expectedProvider?: 'claude' | 'openai';
 }
 
 export type ReaderArticle = Pick<ExplainerV2, 'hero' | 'top_block' | 'sections' | 'charts' | 'references' | 'end_takeaway'>;
@@ -41,6 +42,9 @@ export interface TrialAudit {
   sourceSha256: string;
   model: string;
   maxTokens: number;
+  provider: ProviderId;
+  route: Route;
+  promptSha256: string;
   attemptId: string;
   usage: TokenUsage;
 }
@@ -77,6 +81,26 @@ const discardPersist: typeof persistArtefact = async () => ({
   destinations: { output: 'written', staging: 'skipped', mirror: 'skipped' },
 });
 
+function sha256(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function receiptMismatches(
+  receipt: NormalizedResult, expected: { provider: ProviderId; model: string }, priorAttempts: ReadonlySet<string>,
+): string[] {
+  const found: Array<[string, unknown, unknown]> = [
+    ['provider', receipt.provider, expected.provider],
+    ['model', receipt.model, expected.model],
+    ['route', receipt.route, 'subscription-cli'],
+    ['stage', receipt.stage, 'synthesis'],
+  ];
+  return [
+    ...found.filter(([, actual, wanted]) => actual !== wanted)
+      .map(([field, actual, wanted]) => `${field} ${String(actual)} is not ${String(wanted)}`),
+    ...(priorAttempts.has(receipt.attemptId) ? [`attemptId ${receipt.attemptId} was already used in this trial`] : []),
+  ];
+}
+
 function readerArticle(article: ExplainerV2): ReaderArticle {
   const { hero, top_block, sections, charts, references, end_takeaway } = article;
   return { hero, top_block, sections, charts, references, ...(end_takeaway ? { end_takeaway } : {}) };
@@ -84,13 +108,23 @@ function readerArticle(article: ExplainerV2): ReaderArticle {
 
 export async function comparePaper(options: CompareOptions): Promise<{ blind: BlindRow[]; key: Record<TrialLabel, TrialAudit> }> {
   const labels = checkedLabels(options.labels);
-  const { source, model, maxTokens, date, generate } = options;
-  const sourceSha256 = createHash('sha256').update(source).digest('hex');
+  const { source, model, maxTokens, date, generate, expectedProvider } = options;
+  const sourceSha256 = sha256(source);
   const itemKey = `editorial-trial:${sourceSha256}`;
   const treatments: Array<{ article: ReaderArticle; audit: TrialAudit }> = [];
+  const attempts = new Set<string>();
 
   for (const { prompt, style } of PROMPTS) {
-    const receipt = checkResult(await generate({ system: buildSystemPrompt(style), source, model, maxTokens }));
+    const system = buildSystemPrompt(style);
+    const receipt = checkResult(await generate({ system, source, model, maxTokens }));
+    if (expectedProvider && receipt.finishReason === 'stop') {
+      const mismatches = receiptMismatches(receipt, { provider: expectedProvider, model }, attempts);
+      if (mismatches.length) {
+        throw new EditorialTrialError('TRIAL_RECEIPT_MISMATCH', `${prompt} generation receipt: ${mismatches.join('; ')}.`);
+      }
+    }
+    attempts.add(receipt.attemptId);
+    const promptSha256 = sha256(system);
     for (const { policy, stylePolicy } of POLICIES) {
       const outcome = await finalizeResult(itemKey, receipt, {
         stamp: { expectedDate: date }, checkpoints: memoryCheckpoints(), persist: discardPersist, stylePolicy,
@@ -100,7 +134,8 @@ export async function comparePaper(options: CompareOptions): Promise<{ blind: Bl
         article: readerArticle(outcome.article),
         audit: {
           prompt, policy, status: outcome.status, warnings: outcome.warnings, issues: outcome.issues,
-          sourceSha256, model, maxTokens, attemptId: receipt.attemptId, usage: receipt.usage,
+          sourceSha256, model, maxTokens, provider: receipt.provider, route: receipt.route, promptSha256,
+          attemptId: receipt.attemptId, usage: receipt.usage,
         },
       });
     }

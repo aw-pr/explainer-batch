@@ -68,3 +68,37 @@ test('editorial trial raises the error code of a failed synthesis', async () => 
   })), /OUTPUT_LIMIT/);
   assert.equal(calls, 1);
 });
+
+test('editorial trial without an expected provider records the actual receipt and accepts it', async () => {
+  let calls = 0;
+  const { key } = await comparePaper(options(async () => ({
+    ...result(JSON.parse(fixture), `attempt-${++calls}`), provider: 'claude', route: 'sync-api',
+  })));
+  assert.equal(calls, 2);
+  assert.deepEqual([key.C.provider, key.C.route, key.C.model], ['claude', 'sync-api', 'requested-model']);
+  assert.equal(key.C.promptSha256, key.A.promptSha256);
+  assert.notEqual(key.C.promptSha256, key.D.promptSha256);
+  assert.match(key.D.promptSha256, /^[0-9a-f]{64}$/);
+});
+
+test('editorial trial with an expected provider still raises the provider error of a failed synthesis', async () => {
+  let calls = 0;
+  await assert.rejects(comparePaper({ ...options(async () => {
+    calls++;
+    return {
+      ...result({}, 'attempt'), finishReason: 'length', text: undefined,
+      error: { code: 'OUTPUT_LIMIT', message: 'Output budget exhausted.', retryable: false },
+    } as NormalizedResult;
+  }), expectedProvider: 'openai' }), /OUTPUT_LIMIT/);
+  assert.equal(calls, 1);
+});
+
+test('editorial trial with an expected provider refuses a mismatched receipt without writing output', async () => {
+  let calls = 0;
+  await assert.rejects(comparePaper({ ...options(async () => {
+    calls++;
+    return { ...result(JSON.parse(fixture), `attempt-${calls}`), model: 'requested-model' };
+  }), expectedProvider: 'claude' }), { code: 'TRIAL_RECEIPT_MISMATCH' });
+  assert.equal(calls, 1);
+  assert.deepEqual(fs.readdirSync(temporary), []);
+});
