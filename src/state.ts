@@ -88,6 +88,18 @@ export interface RequestState {
   expectedDate?: string;
   detectedCitation?: DetectedCitation;
   publishedOn?: string;
+  /** Editorial decision for a saved article; absent on rows saved before it was recorded. */
+  editorial?: 'succeeded' | 'needs_review';
+  /** Per-destination delivery of a saved article; absent on rows saved before it was recorded. */
+  destinations?: DeliveryOutcomes;
+}
+
+export type DeliveryStatus = 'written' | 'skipped' | 'failed';
+
+export interface DeliveryOutcomes {
+  output: 'written';
+  staging: DeliveryStatus;
+  mirror: DeliveryStatus;
 }
 
 export interface BatchState {

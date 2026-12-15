@@ -333,6 +333,8 @@ async function saveThroughSeam(
     req.result = 'errored';
     req.output = null;
     req.error = `${outcome.code}: ${outcome.message}`;
+    delete req.editorial;
+    delete req.destinations;
     saveRawOutput(receipt.customId, receipt.text);
     console.error(`  ✗ ${receipt.customId}: ${req.error}`);
     return null;
@@ -340,6 +342,8 @@ async function saveThroughSeam(
   req.result = 'succeeded';
   req.output = path.relative(OUTPUT_DIR, outcome.jsonPath);
   req.error = null;
+  req.editorial = outcome.status;
+  req.destinations = outcome.destinations;
   console.log(`  ✓ ${receipt.customId} → ${req.output}`);
   return outcome.status === 'succeeded' ? outcome.jsonPath : null;
 }
@@ -1258,6 +1262,11 @@ export function printStatus(providerFilter?: ProviderName): void {
     const total = explainers.length;
     const done = explainers.filter(r => r.result === 'succeeded').length;
     const errored = explainers.filter(r => r.result === 'errored').length;
+    const ready = explainers.filter(r => r.editorial === 'succeeded').length;
+    const needsReview = explainers.filter(r => r.editorial === 'needs_review').length;
+    const editorialUnknown = explainers.filter(r => r.result === 'succeeded' && r.editorial === undefined).length;
+    const deliveryFailures = explainers.filter(r =>
+      r.destinations && Object.values(r.destinations).includes('failed')).length;
 
     const batchIn = allReqs.reduce((s, r) => s + (r.usage?.input_tokens ?? 0), 0);
     const batchOut = allReqs.reduce((s, r) => s + (r.usage?.output_tokens ?? 0), 0);
@@ -1271,7 +1280,8 @@ export function printStatus(providerFilter?: ProviderName): void {
     grandStdCost += standardCost;
 
     console.log(`\n${batch.id}  [${batch.status}]  provider: ${provider}  model: ${batch.model ?? '?'}  submitted: ${batch.submitted_at}`);
-    console.log(`  Explainers: ${total} total, ${done} succeeded, ${errored} errored${lanes.length > 0 ? `  |  lanes: ${lanes.length}` : ''}`);
+    const editorialSummary = `${ready} ready, ${needsReview} needs_review${editorialUnknown > 0 ? `, ${editorialUnknown} unknown` : ''}`;
+    console.log(`  Explainers: ${total} total, ${done} succeeded, ${errored} errored  |  ${editorialSummary}  |  ${deliveryFailures} delivery failures${lanes.length > 0 ? `  |  lanes: ${lanes.length}` : ''}`);
 
     if (batchIn > 0) {
       console.log(`  Tokens:   ${batchIn.toLocaleString()} input + ${batchOut.toLocaleString()} output`);
@@ -1284,7 +1294,10 @@ export function printStatus(providerFilter?: ProviderName): void {
       const tokens = req.usage
         ? `  [${req.usage.input_tokens.toLocaleString()}+${req.usage.output_tokens.toLocaleString()} tok  ${formatUsd(req.usage.batch_cost_usd)}]`
         : '';
-      console.log(`    ${tag} ${req.input}${out}${tokens}`);
+      const outcomes = req.result === 'succeeded'
+        ? `  editorial=${req.editorial ?? 'unknown'} staging=${req.destinations?.staging ?? 'unknown'} mirror=${req.destinations?.mirror ?? 'unknown'}`
+        : '';
+      console.log(`    ${tag} ${req.input}${out}${outcomes}${tokens}`);
     }
   }
 
