@@ -84,7 +84,25 @@ The first five cards use synthetic data only. Their serial order and implementat
 
 Four isolated GPT-6.3 Astra medium authors prepared 64, 65, 67 and 68. The parent prepared 66 on the same 5b8bc91 base. Typecheck, contract generation and 247 unit tests passed. Same seats, recovery policy, preparation trial and admission checks as C and D. C through E total 21.1M cache-inclusive first-pair tokens, 30.6M including the 9.5M recovery contingency. Allow 60 work ticks. Recheck quotas and actual headroom before additional starts.
 
-The audit is intentionally diagnostic. It must leave article files, the stored schema, chart eligibility and publication state alone. The table tests reproduce the earlier failure patterns using small synthetic rows. Review actual paper-level evidence separately before changing any enforcement. Keep the October migration parked. Graphviz and website rendering still require a coordinated decision across repos.
+The audit is intentionally diagnostic. It must leave article files, the stored schema, chart eligibility and publication state alone. The table tests reproduce the earlier failure patterns using small synthetic rows. Review actual paper-level evidence separately before changing any enforcement. Keep the October migration parked. Website rendering still requires a coordinated decision across repos. The standalone Graphviz work below is independent.
+
+#### Follow-ups for the next Claude window
+
+These five cards extend the same overnight run. The controller owns the session pause, quota checks, serial dispatch and independent verification. The order below respects code dependencies without making unrelated cards wait for a failed prerequisite.
+
+| Card | Outcome | Depends on | First pair |
+|---|---|---|---|
+| 69 | Resolve compressed table headers and verify the two axes on a single row | Root on the 65 landing | 1.9M |
+| 70 | Render attributed processes, cycles and binary decisions with Graphviz | Root | 2.1M |
+| 71 | Add bounded components and labelled relationships to the same renderer | 70 | 1.9M |
+| 72 | Account separately for returned vision calls and extraction lanes | 67 | 2.8M |
+| 73 | Share local PDF uploads by content digest while retaining distinct editorial requests | 72 | 2.1M |
+
+Card 64 fixed the exchanged-score example on the original RuBench PDF. After 65 the original ClawArena-Team Table 3 still fails because the extracted header splits SMS and its positions drift from the data. Card 69 exercises that layout with synthetic rows. Recheck the original privately after landing, including a control that swaps two costs. The separate historical card 15 clean fixture still needs an operator decision. Keep its hash and the new quantity rule unchanged in this batch.
+
+Cards 70 and 71 deliver standalone explanatory graphics only. The MIT reference fixture is identical to the Research Sweeper generator at 1eb8bff and the Promo Flow vendor copy at preparation. Preserve its notice and versioned specification. Verify process, decision, cycle and component output with installed Graphviz. No change to the shared article contract, default prompt, website, PDF renderer or archive is included.
+
+Four GPT-6.3 Astra medium drafting lanes prepared the five cards on 1a9ee19, with the shared fixture added for the diagram lane. The common baseline passed typecheck, schema generation checks and 276 unit tests. Use the same preparation trial, seats and recovery limits as C and D. This extension adds 10.8M estimated first-pair tokens. At the session pause the remaining first pairs for 66–73 total 16.6M. With a 9.5M contingency for a difficult recovery, plan for 26.1M and 40 work ticks. Recheck live limits and scope before admission. No additional budget is authorised by these estimates.
 
 #### After the evidence run
 
