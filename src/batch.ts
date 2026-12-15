@@ -11,7 +11,9 @@ import { saveRawOutput, OUTPUT_DIR, locateLeadFigure } from './output';
 import { finalizeResult, type FinalizeContext } from './finalize';
 import type { NormalizedResult, TokenUsage } from './llm-contract';
 import { exportHtmlForJsonFiles } from './html-export';
-import { calcCost, formatUsd, BATCH_DISCOUNT } from './pricing';
+import { calcCost, formatUsd } from './pricing';
+import { costCall, summariseLedger, type LedgerEntry } from './cost-ledger';
+import { loadModelRegistry } from './model-registry';
 import { getModelConfig, OPENAI_LANES, laneCustomId, parseLaneCustomId, type OpenAILane } from './model-config';
 import type { InputItem } from './preprocess';
 import { ClaudeProvider, OpenAIProvider, detectClaudeAuthMode, isFatalHttpError, openAIJsonSchemaFormat, type ClaudeAuthMode, type ProviderName, type ProviderMessageResponse, type ProviderBatchStatus } from './providers';
@@ -247,9 +249,11 @@ type CompletionMode = 'batch-api' | 'api_key' | 'claude_cli' | 'codex_cli';
 type CompletionReceipt = NormalizedResult & { provider: ProviderName; finishReason: 'stop' };
 
 function reportedUsage(response: ProviderMessageResponse): TokenUsage {
+  const known = [response.inputTokens, response.outputTokens].filter(count => count !== null).length;
   return {
     in: response.inputTokens, out: response.outputTokens,
-    cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, source: 'reported',
+    cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0,
+    source: known === 2 ? 'reported' : known === 1 ? 'partial' : 'unavailable',
   };
 }
 
@@ -323,12 +327,7 @@ async function saveThroughSeam(
     },
   };
   const outcome = await finalizeResult(receipt.customId, receipt, context);
-  const repairUsage = outcome.receipts.filter(result => result.stage === 'repair').reduce((sum, result) => ({
-    text: '', inputTokens: sum.inputTokens + (result.usage.in ?? 0),
-    outputTokens: sum.outputTokens + (result.usage.out ?? 0),
-  }), { text: '', inputTokens: 0, outputTokens: 0 });
-  applyUsage(req, receipt.provider, receipt.model, receipt.usage.in ?? 0, receipt.usage.out ?? 0,
-    receipt.route === 'batch-api', repairModel, repairUsage);
+  applyLedger(req, priceReceipts(outcome.receipts));
 
   if (outcome.status === 'errored') {
     req.result = 'errored';
@@ -349,27 +348,34 @@ async function saveThroughSeam(
   return outcome.status === 'succeeded' ? outcome.jsonPath : null;
 }
 
-function applyUsage(
-  req: RequestState,
-  provider: ProviderName,
-  baseModel: string,
-  baseIn: number,
-  baseOut: number,
-  baseIsBatch: boolean,
-  repairModel: string,
-  repair?: ProviderMessageResponse
-): void {
-  const baseCost = calcCost(provider, baseModel, baseIn, baseOut, baseIsBatch);
-  const repairCost = repair
-    ? calcCost(provider, repairModel, repair.inputTokens, repair.outputTokens, false)
-    : calcCost(provider, repairModel, 0, 0, false);
+function priceReceipts(receipts: readonly NormalizedResult[]): LedgerEntry[] {
+  const registry = loadModelRegistry();
+  const at = new Date();
+  let repairs = 0;
+  return receipts.map(receipt => costCall(registry, {
+    callId: `${receipt.attemptId}:${receipt.stage === 'repair' ? `repair-${++repairs}` : receipt.stage}`,
+    attemptId: receipt.attemptId, stage: receipt.stage, provider: receipt.provider,
+    route: receipt.route, model: receipt.model, usage: receipt.usage, at,
+  }));
+}
 
+// Replaces rather than appends: a re-collected request reprices the same call ids.
+function applyLedger(req: RequestState, ledger: LedgerEntry[]): void {
+  req.ledger = ledger;
   req.usage = {
-    input_tokens: baseIn + (repair?.inputTokens ?? 0),
-    output_tokens: baseOut + (repair?.outputTokens ?? 0),
-    standard_cost_usd: baseCost.standard_cost_usd + repairCost.standard_cost_usd,
-    batch_cost_usd: baseCost.batch_cost_usd + repairCost.batch_cost_usd,
-    saving_usd: (baseCost.standard_cost_usd + repairCost.standard_cost_usd) - (baseCost.batch_cost_usd + repairCost.batch_cost_usd),
+    input_tokens: ledger.reduce((sum, entry) => sum + (entry.usage.in ?? 0), 0),
+    output_tokens: ledger.reduce((sum, entry) => sum + (entry.usage.out ?? 0), 0),
+  };
+}
+
+function applyLaneUsage(req: RequestState, model: string, inputTokens: number, outputTokens: number, isBatch: boolean): void {
+  const cost = calcCost('openai', model, inputTokens, outputTokens, isBatch);
+  req.usage = {
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
+    standard_cost_usd: cost.standard_cost_usd,
+    batch_cost_usd: cost.batch_cost_usd,
+    saving_usd: cost.saving_usd,
   };
 }
 
@@ -615,7 +621,7 @@ async function collectClaude(batchState: BatchState): Promise<void> {
     try {
       const saved = await saveThroughSeam(
         buildResultReceipt('claude', 'batch-api', batchState.id, entry.customId, freshBatch.model || modelConfig.batchModel,
-          { text: entry.text ?? '', inputTokens: entry.inputTokens ?? 0, outputTokens: entry.outputTokens ?? 0 }),
+          { text: entry.text ?? '', inputTokens: entry.inputTokens ?? null, outputTokens: entry.outputTokens ?? null }),
         req, expectedDate, modelConfig.repairModel,
         createRepairAdapter(client, 'api_key', modelConfig.repairModel, modelConfig.repairMaxTokens),
       );
@@ -657,7 +663,7 @@ async function collectOpenAI(batchState: BatchState): Promise<void> {
       try {
         const saved = await saveThroughSeam(
           buildResultReceipt('openai', 'batch-api', batchState.id, entry.customId, freshBatch.synthesis_model ?? modelConfig.synthesisModel,
-            { text: entry.text ?? '', inputTokens: entry.inputTokens ?? 0, outputTokens: entry.outputTokens ?? 0 }),
+            { text: entry.text ?? '', inputTokens: entry.inputTokens ?? null, outputTokens: entry.outputTokens ?? null }),
           req, expectedDate, modelConfig.repairModel,
           createRepairAdapter(client, 'api_key', modelConfig.repairModel, modelConfig.repairMaxTokens),
         );
@@ -688,15 +694,12 @@ async function collectOpenAI(batchState: BatchState): Promise<void> {
     }
 
     req.result = 'succeeded';
-    applyUsage(
+    applyLaneUsage(
       req,
-      'openai',
       freshBatch.lane_model ?? freshBatch.model ?? modelConfig.laneModel,
       entry.inputTokens ?? 0,
       entry.outputTokens ?? 0,
       true,
-      modelConfig.repairModel,
-      undefined
     );
 
     const parsed = parseLaneCustomId(entry.customId);
@@ -782,7 +785,7 @@ async function collectOpenAI(batchState: BatchState): Promise<void> {
     try {
       const saved = await saveThroughSeam(
         buildResultReceipt('openai', 'batch-api', synthBatchId, entry.customId, synthesisModel,
-          { text: entry.text ?? '', inputTokens: entry.inputTokens ?? 0, outputTokens: entry.outputTokens ?? 0 }),
+          { text: entry.text ?? '', inputTokens: entry.inputTokens ?? null, outputTokens: entry.outputTokens ?? null }),
         req, expectedDate, modelConfig.repairModel,
         createRepairAdapter(client, 'api_key', modelConfig.repairModel, modelConfig.repairMaxTokens),
       );
@@ -839,15 +842,12 @@ async function collectOpenAILocal(batchState: BatchState): Promise<void> {
 
             laneReq.result = 'succeeded';
             laneReq.error = null;
-            applyUsage(
+            applyLaneUsage(
               laneReq,
-              'openai',
               freshBatch.lane_model ?? modelConfig.laneModel,
-              laneResp.inputTokens,
-              laneResp.outputTokens,
+              laneResp.inputTokens ?? 0,
+              laneResp.outputTokens ?? 0,
               false,
-              modelConfig.repairModel,
-              undefined
             );
             laneMap[lane] = laneResp.text;
           } catch (error) {
@@ -1053,15 +1053,12 @@ async function runOpenAISync(batchId: string, items: InputItem[]): Promise<void>
 
             laneReq.result = 'succeeded';
             laneReq.error = null;
-            applyUsage(
+            applyLaneUsage(
               laneReq,
-              'openai',
               freshBatch.lane_model ?? modelConfig.laneModel,
-              laneResp.inputTokens,
-              laneResp.outputTokens,
+              laneResp.inputTokens ?? 0,
+              laneResp.outputTokens ?? 0,
               false,
-              modelConfig.repairModel,
-              undefined
             );
             laneMap[lane] = laneResp.text;
           } catch (error) {
@@ -1200,13 +1197,40 @@ export async function runSync(provider: ProviderName, items: InputItem[]): Promi
   return id;
 }
 
+interface ScopedCost {
+  charge: number | null;
+  equivalent: number | null;
+  saving: number | null;
+  known: number;
+}
+
+// A row that recorded usage or saved an article without a ledger predates
+// receipts: its calls cost something unknown, so inclusive totals cannot be
+// stated. Rows with neither (pending, or failed before any call returned) add nothing.
+function predatesLedger(req: RequestState): boolean {
+  return req.ledger === undefined && (req.usage !== undefined || req.result === 'succeeded');
+}
+
+function explainerCost(requests: readonly RequestState[]): ScopedCost {
+  const explainers = requests.filter(req => req.type === 'explainer');
+  const summary = summariseLedger(explainers.flatMap(req => req.ledger ?? []));
+  const legacy = explainers.some(predatesLedger);
+  return {
+    charge: legacy ? null : summary.estimated_charge_usd,
+    equivalent: legacy ? null : summary.api_equivalent_usd,
+    saving: legacy ? null : summary.saving_usd,
+    known: summary.known_charge_usd,
+  };
+}
+
+function formatScopedCost(cost: ScopedCost): string {
+  const usd = (amount: number | null) => amount === null ? 'unknown' : formatUsd(amount);
+  return `Synthesis+repair charge=${usd(cost.charge)} equivalent=${usd(cost.equivalent)} `
+    + `saving=${usd(cost.saving)} known=${formatUsd(cost.known)}`;
+}
+
 function printBatchCostSummary(batch: BatchState): void {
-  const reqs = Object.values(batch.requests).filter(r => r.usage);
-  if (reqs.length === 0) return;
-  const totalBatch = reqs.reduce((s, r) => s + (r.usage?.batch_cost_usd ?? 0), 0);
-  const totalStandard = reqs.reduce((s, r) => s + (r.usage?.standard_cost_usd ?? 0), 0);
-  const totalSaving = reqs.reduce((s, r) => s + (r.usage?.saving_usd ?? 0), 0);
-  console.log(`\n  Cost: ${formatUsd(totalBatch)} (effective) — saved ${formatUsd(totalSaving)} vs standard ${formatUsd(totalStandard)} — up to ${Math.round(BATCH_DISCOUNT * 100)}% batch discount where applicable`);
+  console.log(`\n  Cost: ${formatScopedCost(explainerCost(Object.values(batch.requests)))}`);
 }
 
 export async function pollAndRetrieve(provider: ProviderName, batchId?: string): Promise<void> {
@@ -1262,8 +1286,7 @@ export function printStatus(providerFilter?: ProviderName): void {
 
   let grandIn = 0;
   let grandOut = 0;
-  let grandBatchCost = 0;
-  let grandStdCost = 0;
+  const shownExplainers: RequestState[] = [];
   let shown = 0;
 
   for (const batch of [...state.batches].reverse()) {
@@ -1285,14 +1308,10 @@ export function printStatus(providerFilter?: ProviderName): void {
 
     const batchIn = allReqs.reduce((s, r) => s + (r.usage?.input_tokens ?? 0), 0);
     const batchOut = allReqs.reduce((s, r) => s + (r.usage?.output_tokens ?? 0), 0);
-    const batchCost = allReqs.reduce((s, r) => s + (r.usage?.batch_cost_usd ?? 0), 0);
-    const standardCost = allReqs.reduce((s, r) => s + (r.usage?.standard_cost_usd ?? 0), 0);
-    const saving = allReqs.reduce((s, r) => s + (r.usage?.saving_usd ?? 0), 0);
 
     grandIn += batchIn;
     grandOut += batchOut;
-    grandBatchCost += batchCost;
-    grandStdCost += standardCost;
+    shownExplainers.push(...explainers);
 
     console.log(`\n${batch.id}  [${batch.status}]  provider: ${provider}  model: ${batch.model ?? '?'}  submitted: ${batch.submitted_at}`);
     const editorialSummary = `${ready} ready, ${needsReview} needs_review${editorialUnknown > 0 ? `, ${editorialUnknown} unknown` : ''}`;
@@ -1300,27 +1319,26 @@ export function printStatus(providerFilter?: ProviderName): void {
 
     if (batchIn > 0) {
       console.log(`  Tokens:   ${batchIn.toLocaleString()} input + ${batchOut.toLocaleString()} output`);
-      console.log(`  Cost:     ${formatUsd(batchCost)} (effective)  |  ${formatUsd(standardCost)} (standard)  |  saved ${formatUsd(saving)}`);
     }
+    console.log(`  Cost: ${formatScopedCost(explainerCost(explainers))}`);
 
     for (const req of explainers) {
       const tag = req.result === 'succeeded' ? '✓' : req.result === 'errored' ? '✗' : '…';
       const out = req.output ? ` → ${path.basename(req.output)}` : '';
       const tokens = req.usage
-        ? `  [${req.usage.input_tokens.toLocaleString()}+${req.usage.output_tokens.toLocaleString()} tok  ${formatUsd(req.usage.batch_cost_usd)}]`
+        ? `  [${req.usage.input_tokens.toLocaleString()}+${req.usage.output_tokens.toLocaleString()} tok]`
         : '';
       const outcomes = req.result === 'succeeded'
         ? `  editorial=${req.editorial ?? 'unknown'} staging=${req.destinations?.staging ?? 'unknown'} mirror=${req.destinations?.mirror ?? 'unknown'}`
         : '';
-      console.log(`    ${tag} ${req.input}${out}${outcomes}${tokens}`);
+      console.log(`    ${tag} ${req.input}${out}${outcomes}${tokens} ${formatScopedCost(explainerCost([req]))}`);
     }
   }
 
-  if (grandBatchCost > 0) {
-    const grandSaving = grandStdCost - grandBatchCost;
+  if (shown > 0) {
     console.log(`\n${'─'.repeat(70)}`);
     console.log(`All-time: ${grandIn.toLocaleString()} in + ${grandOut.toLocaleString()} out tokens`);
-    console.log(`          ${formatUsd(grandBatchCost)} spent (effective)  |  ${formatUsd(grandStdCost)} (standard)  |  ${formatUsd(grandSaving)} saved`);
+    console.log(`All-time cost: ${formatScopedCost(explainerCost(shownExplainers))}`);
   }
 
   if (shown === 0) {

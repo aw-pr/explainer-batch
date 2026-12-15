@@ -50,10 +50,11 @@ export interface ProviderBatchStatus {
   };
 }
 
+/** A null count was not reported; zero means the provider reported zero. */
 export interface ProviderMessageResponse {
   text: string;
-  inputTokens: number;
-  outputTokens: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
 }
 
 export interface ClaudeBatchResultItem {
@@ -69,8 +70,8 @@ export interface OpenAIBatchResultItem {
   customId: string;
   type: 'succeeded' | 'errored';
   text?: string;
-  inputTokens?: number;
-  outputTokens?: number;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
   error?: string;
 }
 
@@ -391,6 +392,10 @@ export function openAIJsonSchemaFormat(schema: Record<string, unknown>) {
   return { type: 'json_schema' as const, name: 'explainer' as const, strict: true as const, schema };
 }
 
+function reportedCount(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null;
+}
+
 function assertOpenAIResponseComplete(body: ResponsesBody): void {
   assertCompleteResponse('openai', {
     truncated: body.status === 'incomplete',
@@ -588,8 +593,8 @@ export class OpenAIProvider {
           customId: row.custom_id,
           type: 'succeeded',
           text,
-          inputTokens: Number(body.usage?.input_tokens ?? 0),
-          outputTokens: Number(body.usage?.output_tokens ?? 0),
+          inputTokens: reportedCount(body.usage?.input_tokens),
+          outputTokens: reportedCount(body.usage?.output_tokens),
         };
       }
     }
@@ -626,8 +631,8 @@ export class OpenAIProvider {
       assertOpenAIResponseComplete(body);
       return {
         text: extractOutputText(body),
-        inputTokens: Number(body.usage?.input_tokens ?? 0),
-        outputTokens: Number(body.usage?.output_tokens ?? 0),
+        inputTokens: reportedCount(body.usage?.input_tokens),
+        outputTokens: reportedCount(body.usage?.output_tokens),
       };
     }
 

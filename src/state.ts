@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import type { LedgerEntry } from './cost-ledger';
 import { LlmContractError } from './llm-contract';
 import type { ProviderName } from './providers';
 import { withStateLock } from './state-v2';
@@ -45,12 +46,16 @@ export interface RecreateDirective {
   dataFile?: string;
 }
 
+/**
+ * Token sums count only reported tokens. Explainer rows that carry a ledger
+ * omit the money fields; rows written before the ledger, and lane rows, keep them.
+ */
 export interface TokenUsage {
   input_tokens: number;
   output_tokens: number;
-  standard_cost_usd: number;
-  batch_cost_usd: number;
-  saving_usd: number;
+  standard_cost_usd?: number | null;
+  batch_cost_usd?: number | null;
+  saving_usd?: number | null;
 }
 
 export interface DetectedCitation {
@@ -76,6 +81,8 @@ export interface RequestState {
   result: 'pending' | 'succeeded' | 'errored';
   error: string | null;
   usage?: TokenUsage;
+  /** One priced entry per returned synthesis or repair call; absent on rows saved before it was recorded. */
+  ledger?: LedgerEntry[];
   focusHint?: string;
   imageOverride?: {
     source_figure?: string;
