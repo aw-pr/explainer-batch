@@ -35,6 +35,7 @@ export interface FinalizeContext {
   repair?: (instruction: string, payload: string) => Promise<NormalizedResult>;
   figure?: (wire: ModelOutputV2, itemKey: string) => Promise<FigureAsset | null>;
   persist?: typeof persistArtefact;
+  stylePolicy?: 'advisory';
 }
 
 interface OutcomeBase {
@@ -141,6 +142,22 @@ export function wireIssues(wire: unknown, ctx: WireContext): string[] {
   return issues;
 }
 
+const COSMETIC_STYLE = /^style \((?:dash|spelling|banned-phrase)\) at /;
+
+interface Assessment {
+  issues: string[];
+  warnings: string[];
+}
+
+function assessWire(wire: unknown, ctx: WireContext, policy: FinalizeContext['stylePolicy']): Assessment {
+  const all = wireIssues(wire, ctx);
+  if (policy !== 'advisory') return { issues: all, warnings: [] };
+  return {
+    issues: all.filter(issue => !COSMETIC_STYLE.test(issue)),
+    warnings: all.filter(issue => COSMETIC_STYLE.test(issue)),
+  };
+}
+
 function stripNulls(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(stripNulls);
   if (!isObject(value)) return value;
@@ -212,6 +229,7 @@ interface Progress {
   dropped: string[];
   receipts: NormalizedResult[];
   repairAttempts: number;
+  warnings?: string[];
 }
 
 interface FinalProgress extends Omit<Progress, 'wire' | 'dropped'> {
@@ -253,7 +271,9 @@ export async function finalizeResult(
     return { ...base, status: 'errored', code: receipt.error.code, message: receipt.error.message || 'Synthesis failed.' };
   }
   const ctx = { citationKnown: context.stamp.detectedReference !== undefined };
-  const key = `finalize:${JSON.stringify([itemKey, receipt.attemptId])}`;
+  const policy = context.stylePolicy;
+  const advisory = policy === 'advisory';
+  const key = `finalize:${JSON.stringify(advisory ? [itemKey, receipt.attemptId, policy] : [itemKey, receipt.attemptId])}`;
   const checkpoints = context.checkpoints;
   let final = await checkpoints.get(`${key}:final`) as FinalProgress | undefined;
   if (!final) {
@@ -264,7 +284,7 @@ export async function finalizeResult(
         return { ...base, status: 'errored', code: 'INVALID_JSON', message: 'Output is not parseable JSON.' };
       }
       let { wire, dropped } = canonicaliseWire(parsed, ctx);
-      let issues = wireIssues(wire, ctx);
+      let { issues, warnings } = assessWire(wire, ctx, policy);
       const originalCharts = copy(isObject(wire) ? wire.charts : undefined);
       const receipts: NormalizedResult[] = [receipt];
       let repairAttempts = 0;
@@ -280,19 +300,19 @@ export async function finalizeResult(
         if (!isObject(parsedReply)) continue;
         // Discard reply charts before canonicalising so even their text cannot enter the record.
         const candidate = canonicaliseWire({ ...parsedReply, charts: copy(originalCharts) }, ctx);
-        const nextIssues = wireIssues(candidate.wire, ctx);
+        const nextIssues = assessWire(candidate.wire, ctx, policy).issues;
         if (nextIssues.length < issues.length) {
           wire = candidate.wire;
           dropped = [...dropped, ...candidate.dropped];
           issues = nextIssues;
         }
       }
-      progress = { wire, dropped, receipts, repairAttempts };
+      progress = { wire, dropped, receipts, repairAttempts, ...(advisory ? { warnings } : {}) };
       await checkpoints.put(`${key}:repair`, copy(progress));
     }
     progress = copy(progress);
     const wire = progress.wire;
-    let issues = wireIssues(wire, ctx);
+    let { issues, warnings } = assessWire(wire, ctx, policy);
     if (isObject(wire)) {
       if (Array.isArray(wire.charts)) {
         const thin = dropThinCharts(wire.charts as Chart[]);
@@ -320,13 +340,14 @@ export async function finalizeResult(
         wire.figure_request = null;
         progress.dropped.push('figure_request: invalid request removed');
       }
-      issues = wireIssues(wire, ctx);
+      ({ issues, warnings } = assessWire(wire, ctx, policy));
     }
+    warnings = [...new Set([...progress.warnings ?? [], ...warnings])];
     const structural = structuralIssues(wire, ctx);
     if (structural.length) {
       return {
         ...base, receipts: progress.receipts, repairAttempts: progress.repairAttempts,
-        issues, status: 'errored', code: 'INVALID_ARTICLE', message: structural.join('\n'),
+        issues, warnings, status: 'errored', code: 'INVALID_ARTICLE', message: structural.join('\n'),
       };
     }
     let figure: FigureProgress | undefined;
@@ -364,7 +385,7 @@ export async function finalizeResult(
     }
     final = {
       article, issues, receipts: progress.receipts, repairAttempts: progress.repairAttempts,
-      figureBytes: figure?.asset?.bytes,
+      figureBytes: figure?.asset?.bytes, ...(advisory ? { warnings } : {}),
       artefactDigest: sha256(JSON.stringify(article, null, 2)), chartDigest: sha256(sortedJson(article.charts)),
     };
     await checkpoints.put(`${key}:final`, copy(final));
@@ -375,7 +396,7 @@ export async function finalizeResult(
   });
   return {
     itemKey, status: final.issues.length === 0 ? 'succeeded' : 'needs_review',
-    article: final.article, issues: final.issues, warnings: [],
+    article: final.article, issues: final.issues, warnings: final.warnings ?? [],
     receipts: final.receipts, repairAttempts: final.repairAttempts,
     artefactDigest: final.artefactDigest, chartDigest: final.chartDigest, ...saved,
   };
