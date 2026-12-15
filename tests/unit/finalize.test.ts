@@ -352,6 +352,7 @@ test('replay after persist failure retains receipts and exact digests without fu
   let repairCalls = 0;
   const store = checkpoints();
   const ctx = context({
+    stamp: { expectedDate: '2026-10-20' },
     checkpoints: store,
     repair: async () => { repairCalls++; return { ...receipt(article()), stage: 'repair' }; },
   });
@@ -455,7 +456,7 @@ test('destination copy failures preserve atomic output and review copies are ski
   const staging = path.join(temporary, 'website', 'explainers-new');
   fs.rmSync(staging, { recursive: true, force: true });
   fs.writeFileSync(staging, 'Block staging directory creation');
-  const saved = await finalizeResult('copy-failure', receipt(article()), context());
+  const saved = await finalizeResult('copy-failure', receipt(article()), context({ stamp: { expectedDate: '2026-10-21' } }));
   assert.equal(saved.status, 'succeeded');
   if (saved.status === 'errored') return;
   assert.deepEqual(saved.destinations, { output: 'written', staging: 'failed', mirror: 'written' });

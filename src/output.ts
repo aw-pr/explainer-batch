@@ -2,7 +2,8 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { randomUUID } from 'node:crypto';
-import type { Chart, ExplainerV2, ModelOutputV2 } from '../contract/explainer-v2';
+import { isDeepStrictEqual } from 'node:util';
+import { ExplainerV2, type Chart, type ModelOutputV2 } from '../contract/explainer-v2';
 import type { FigureAsset } from './finalize';
 import { extractFigureViaVlm } from './figure-vlm';
 import { locateEmbeddedFigure } from './figure-locator/pdf-embedded';
@@ -237,6 +238,66 @@ export function dropThinCharts(charts: Chart[]): { kept: Chart[]; dropped: strin
   return { kept, dropped };
 }
 
+async function readOccupant(file: string): Promise<Buffer | null> {
+  try {
+    return await fs.promises.readFile(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function sameSource(stored: ExplainerV2['metadata']['source'], incoming: ExplainerV2['metadata']['source']): boolean {
+  return !!stored && !!incoming && stored.kind === incoming.kind && stored.ref === incoming.ref;
+}
+
+/**
+ * Refuses a save that would replace another article's JSON or figure at one
+ * destination. Existing JSON may be replaced only by an exact replay or by a
+ * refresh from the same stored source; an existing figure only by identical
+ * bytes or when that authorised JSON already references it.
+ */
+async function assertSaveOwnership(destination: string, article: ExplainerV2, figureBytes?: Buffer): Promise<void> {
+  const { slug } = article.metadata;
+  const refuse = (reason: string): never => {
+    throw new Error(`Output collision for ${slug} in ${destination}: ${reason}`);
+  };
+  let storedJson: Buffer | null;
+  try {
+    storedJson = await readOccupant(path.join(destination, `${slug}.json`));
+  } catch (error) {
+    return refuse(`existing JSON is unreadable (${(error as NodeJS.ErrnoException).code ?? 'error'})`);
+  }
+  let authorised: ExplainerV2 | null = null;
+  if (storedJson) {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(storedJson.toString('utf8'));
+    } catch {
+      return refuse('existing JSON is malformed');
+    }
+    const parsed = ExplainerV2.safeParse(raw);
+    if (!parsed.success) return refuse('existing JSON is not a stored v2 article');
+    if (parsed.data.metadata.slug !== slug) return refuse(`existing JSON records slug ${parsed.data.metadata.slug}`);
+    const replay = isDeepStrictEqual(raw, JSON.parse(JSON.stringify(article)));
+    if (!replay && !sameSource(parsed.data.metadata.source, article.metadata.source)) {
+      return refuse('existing JSON belongs to a different or unidentified source');
+    }
+    authorised = parsed.data;
+  }
+  if (!article.lead_figure) return;
+  if (!figureBytes) throw new Error('Lead figure bytes are required to persist its sidecar');
+  const { asset } = article.lead_figure;
+  let storedFigure: Buffer | null;
+  try {
+    storedFigure = await readOccupant(path.join(destination, asset));
+  } catch (error) {
+    return refuse(`existing figure ${asset} is unreadable (${(error as NodeJS.ErrnoException).code ?? 'error'})`);
+  }
+  if (!storedFigure || storedFigure.equals(figureBytes)) return;
+  if (authorised?.lead_figure?.asset !== asset) return refuse(`existing figure ${asset} is not referenced by this article's JSON`);
+}
+
 export async function persistArtefact(
   article: ExplainerV2,
   { itemKey, kind, figureBytes }: { itemKey: string; kind: 'success' | 'review'; figureBytes?: Buffer },
@@ -265,6 +326,7 @@ export async function persistArtefact(
       await fs.promises.rm(temporary, { force: true });
     }
   };
+  await assertSaveOwnership(directory, article, figureBytes);
   await fs.promises.mkdir(directory, { recursive: true });
   try {
     await writeSidecar(directory);
@@ -277,6 +339,7 @@ export async function persistArtefact(
   const copy = async (destination: string | null): Promise<'written' | 'skipped' | 'failed'> => {
     if (kind === 'review' || !destination) return 'skipped';
     try {
+      await assertSaveOwnership(destination, article, figureBytes);
       await fs.promises.mkdir(destination, { recursive: true });
       await writeSidecar(destination);
       await fs.promises.copyFile(jsonPath, path.join(destination, filename));
