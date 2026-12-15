@@ -23,6 +23,7 @@
     "poll": "ts-node src/index.ts poll",
     "status": "ts-node src/index.ts status",
     "retry": "ts-node src/index.ts retry",
+    "trial": "ts-node scripts/editorial-trial.ts",
     "process:secure:tmux": "bash ./scripts/run-batch-tmux.sh",
     "process:claude:tmux": "PROVIDER=claude EXTRA_ARGS=--sync SESSION_NAME=explainer-claude-sync bash ./scripts/run-batch-tmux.sh",
     "render-html": "ts-node scripts/render-html.ts",

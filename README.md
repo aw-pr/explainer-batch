@@ -153,6 +153,7 @@ in a detached tmux session with a sanitised environment. If `op-fetch` or
 | `npm run status` | Show all batches, per-request results, token counts |
 | `npm run process -- --sync` | Run synchronously on a subscription (no batch queue, never an API key) |
 | `npm run retry -- --provider claude\|openai <sync-id>` | Retry only the failed local PDFs of one ended subscription sync run, once (see [Retrying failed PDFs](#retrying-failed-pdfs)) |
+| `npm run trial -- --provider openai\|claude --model <id> --source <txt> --max-tokens <n> --out <new-dir> [--execute]` | Preview, or with `--execute` run, a private two-call editorial trial with a separate blind reader packet (see [Editorial trial](#editorial-trial-text-only)) |
 | `npm run export-html -- --input-dir output` | Re-render HTML from existing JSON (needs `WEBSITE_REPO`) |
 | `npm run render-html -- <json> [--out <html>]` | Render one explainer JSON to a standalone HTML file (needs `WEBSITE_REPO`) |
 | `npm run reextract -- <json> <pdf-or-url> [figure-label] [--caption "…"] [--alt "…"] [--page N]` | Still a v1 tool: it writes an inline `image` block and does not update a v2 `lead_figure` sidecar. Re-runs VLM figure extraction and patches the JSON in place |
@@ -335,6 +336,84 @@ Every refusal exits 1 before any model call or state write. The child then
 runs through the normal sync path, with per-paper checkpoints, delivery and
 the cost summary. Retry never resubmits API batches or URLs and never runs on
 its own.
+
+## Editorial trial (text only)
+
+`trial` compares the default and relaxed system prompts on one paper, each
+finalised under the strict and advisory style policies, and splits the result
+into a blind packet for readers and a private key for the operator. It is a
+review tool, not a production run: nothing reaches `state.json`, `output/`,
+the website staging copy, the Obsidian mirror or git.
+
+**Plan first.** Without `--execute` the command only validates its arguments
+and prints a plan: 2 synthesis calls and the advisory output ceiling. It does
+not load `.env`, check a login, contact a provider or write anything. This is
+also the offline example:
+
+```bash
+printf 'Plain text of the paper.\n' > /tmp/paper.txt
+npm run trial -- --provider openai --model gpt-5.6-terra \
+  --source /tmp/paper.txt --max-tokens 16000 --out /tmp/trial-round-1
+```
+
+Every flag except `--execute` is required exactly once; an unknown or repeated
+flag, a provider other than `openai` or `claude`, a `--max-tokens` that is not a
+positive whole number, a source that is not a non-empty UTF-8 text file, or an
+`--out` that already exists (even empty) or has no parent directory exits 1
+with nothing sent. The source is sent exactly as read; extract the paper's
+text yourself, as the trial never reads PDFs, URLs, figures or focus sidecars.
+
+**Execution.** Adding `--execute` spends subscription capacity. The command
+loads the fill-only `.env`, refuses an `--out` inside the production output,
+input, website or Obsidian directories, reserves `--out`, then admits one
+subscription (the same login and paid-key refusals as `process --sync`) and
+makes exactly two text-only synthesis calls on the same source and today's UTC
+date. There is no separate style generation, repair or vision call. Each call
+must come back complete, on the named provider, route and model, with its own
+attempt id; a drifted receipt exits 1 with `TRIAL_RECEIPT_MISMATCH`, and any
+other refusal or failure exits 1 with its error code. Raw responses, attempt
+ids and article text are never printed. A failed or interrupted run removes the
+reservation and its staging directory, so `--out` is either complete or absent.
+
+`--max-tokens` is advisory: it reaches each subscription CLI as an output
+budget, not a hard cap, and a truncated draft fails the trial
+(`TRIAL_INCOMPLETE_RECEIPT`) rather than being scored. Expect each call to take
+the time and quota of one subscription synthesis.
+
+**Output.** A successful run leaves exactly two directories:
+
+- `reader/articles.json`: four rows, labels `A` to `D` in order, each with the
+  reader-visible article only. Labels are shuffled with fresh randomness on
+  every run.
+- `reader/scores.json`: one blank row per label for the reader to fill in.
+- `private/audit.json` (directory `0700`, file `0600`): the run `date`, the
+  source `sha256`, the two normalised generation `receipts` (raw text, model,
+  route, attempt id, usage) and the `key` mapping each label to its prompt,
+  policy, finalisation status, warnings, issues, prompt hash and attempt id.
+
+Only `reader/` goes to reviewers. Keep `private/` until scoring is complete,
+and keep `--out` outside the repository (or in a gitignored directory) so the
+packet is never checked in.
+
+**Reader rubric.** Score each label on its own, without guessing which prompt
+produced it:
+
+| Field | How to fill it |
+|---|---|
+| `clarity` | 1-5: can a non-specialist follow the argument on one read? |
+| `specificity` | 1-5: are the claims concrete (numbers, methods, named results) rather than generic? |
+| `repetition` | 1-5: 5 means no point is restated needlessly |
+| `usefulness` | 1-5: would you send this to a colleague instead of the paper's abstract? |
+| `unsupportedClaims` | quote each statement the source does not support |
+| `missingCaveats` | each limitation the paper states that the article drops |
+| `evidence` | short quotes or section names behind your scores |
+
+**Identical articles.** Strict and advisory finalisation of the same draft
+often produce the same text, and two labels may read identically. Score every
+label anyway and do not copy scores between them; identical scores for
+identical text are expected and are themselves the evidence that the policy
+made no difference on this paper. Compare against the private key only after
+all four rows are scored.
 
 ## How it works
 
