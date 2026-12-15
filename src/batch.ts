@@ -953,6 +953,9 @@ async function runClaudeSync(batchId: string, items: InputItem[]): Promise<void>
       req.result = 'errored';
       req.error = error instanceof Error ? error.message : String(error);
       console.error(`  ✗ ${item.customId} — ${req.error}`);
+    } finally {
+      // Checkpoint every finished paper before the next starts; the batch stays processing.
+      mergeBatch(freshBatch);
     }
   }
 
@@ -1116,6 +1119,9 @@ async function runOpenAISync(batchId: string, items: InputItem[]): Promise<void>
       req.result = 'errored';
       req.error = error instanceof Error ? error.message : String(error);
       console.error(`  ✗ ${item.customId} — ${req.error}`);
+    } finally {
+      // Checkpoint every finished paper before the next starts; the batch stays processing.
+      mergeBatch(freshBatch);
     }
   }
 
