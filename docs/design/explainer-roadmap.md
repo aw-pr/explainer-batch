@@ -1,10 +1,36 @@
 # Explainer programme · 15 December 2026
 
-**Prepared for review.** Only the first two runs have cards. No queue insertion, live trial, billing change, archive rewrite or site release is authorised by this plan. Recheck the recorded baselines when picking up work.
+**Current status.** A and B landed on private dev through `10a3157`. C and D are prepared for review. No queue insertion, live generation, site release or migration follows from this plan.
 
-## Start here
+## Next runs
 
-Read the current stage history and inspect `git worktree list` before assigning changes. At review, dev was `049b42e`. The separate `wip/v2-followups` tree on `b963025` held 29 uncommitted paths including a migration, v2 re-extraction, Claude runtime selection, and changes to card 21 and its frozen test. Preserve it. Compare its changes to the current branch before touching overlapping modules. Recover useful pieces individually after independent review. Keep the old frozen contracts intact and seek a separate decision on incompatible changes.
+Start from current dev. The October `wip/v2-followups` worktree and the archived Promo Flow migration patch stay separate by operator decision. Do not merge, restore or port those changes. Leave the historical tests and v1 reader in place. The old conversion recorded losses on 12 website articles and three unresolved local records. Its blanket number guard rejects the supported correction exercised by 55. Use current contracts and fresh evidence for any future work.
+
+| Run | Card and outcome | Depends on | First pair |
+|---|---|---|---|
+| C | 57 · Reject conflicting JSON and figure writes at each destination | Root | 1.5M |
+| C | 58 · Report synthesis and repair costs using the route on each receipt | 57 | 1.7M |
+| C | 59 · Retry known failed PDFs from one completed subscription run | 58 | 2.1M |
+| C | 60 · Check explicit amounts, signs, units and comparisons in headline and pill claims | Root | 1.5M |
+| D | 61 · Reject mismatched generation receipts and identify the exact prompts | Root | 1.3M |
+| D | 62 · Connect the trial to existing subscription adapters with offline doubles | 61 | 1.9M |
+| D | 63 · Preview a text-only trial and separate private evidence from reader packets | 61, 62 | 1.8M |
+
+Both runs use serial dispatch. C and D can be admitted separately. Queue order is the suggested reading order. The declared dependencies control eligibility. Hold live trials until both runs have independent passes. For each landing, check the applicable previous contracts on the integrated code, especially 48 and 51–56. Card 59 uses the same production subscription policy as 52. Card 60 preserves the correction in 55. Cards 61–63 preserve 56's first-draft comparison and keep the production prompt unchanged.
+
+**Limits.** Card 57 can distinguish stored URLs and PDF basenames. It cannot distinguish different PDF bytes behind one basename. Card 59 binds new retries to the recorded bytes. It does not recover interrupted unknown outcomes. Card 58 excludes separate vision and extraction lane charges. Card 60 checks explicit numeric evidence within the article. Claim meaning and accuracy against the paper still require review. D measures subscription adapter behaviour offline. Token ceilings can be advisory. Do not promise a hard token cap or successful live authentication from these tests.
+
+### Preparation and admission for C and D
+
+The parent wrote 59, 61 and 63. Four isolated drafting lanes prepared 57, 58, 60 and 62 at the same base. All authors used GPT-6.3 Astra, medium effort on delegated lanes. The ordinary preparation trial covers focused negative and positive controls, lessons, frozen digests, strict lint and committed replay. Optional cold read, claims closure and full historical rehearsal omitted. On `10a3157`, typecheck, generated-contract check and 247 unit tests passed. Cards targeting new entry points have a missing-feature baseline. Their later assertions only become executable after the entry points exist. Require all cases to pass before acceptance.
+
+Proposed seats for each card are Claude Opus 5.5 high worker and GPT-6.1 Sol high verifier on subscription routes, 60 and 30 minutes respectively. Allow up to ten attempts per card with diagnosis, default remaining fix rounds and three times the card estimate for the loop, subject to all existing gates. Park amendments. No network, live provider use or GUI needed to judge the implementation.
+
+Worker and verifier cache-inclusive medians were 795,927 and 432,760 tokens over 66 and 65 roles. Combined role p95 was 3,163,194. Estimated first pairs total 6.8M for C and 5.0M for D. Reserve another 9.5M in the forecast for one difficult recovery, based on the prior subscription card's total. This yields 21.3M planning demand and 36 work ticks. It is neither a limit increase nor coverage of all possible retries. Refresh headroom, the registered wake owner, existing hold, quotas and seats at admission. Re-run card-test on the exact proposed base whenever HEAD changes. Review the explicit Node checks in each host and sandbox receipt where the generic runner warns about TypeScript.
+
+## Completed work · A and B
+
+The first two runs landed as one six-card queue. Independent verification passed on all six. Card 52 took one additional repair and reassessment. The combined branch passed 247 unit tests and 39 focused contract cases. Dispatch used 15,777,463 cache-inclusive subscription tokens against the original 10M forecast. The next sections retain the original estimates for comparison.
 
 | Run and proposed order | Observable outcome | Dependency | First pair |
 |---|---|---|---|
@@ -19,7 +45,7 @@ Use the numbered cards under `stage-cards/` with matching tests under `tests/con
 
 **Proposed seats** are Claude Opus 5.5 high for implementation and GPT-6.1 Sol high for independent verification throughout. Local dependencies, no GUI or external services. Each card allows 60 worker minutes and 30 verifier minutes. Ten attempts maximum, diagnosed recovery only, default fix rounds from remaining attempts and loop allowance three times the card estimate. Park amendments. Stop on missing evidence, a frozen conflict, ambiguous spend or a prerequisite that has yet to land.
 
-### Preparation and admission
+### Historical preparation and admission for A and B
 
 Two drafting lanes handled 52 and 54–55. The parent prepared 51, 53 and 56 and integrated both lanes. All used GPT-6.3 Astra, with medium effort on the delegated lanes. Ordinary-card preparation trial. Author lessons lookup, negative-case review, focused red proofs, digests and strict lint ran. No optional cross-family cold read, full historical rehearsal or pipeline claims. Independent implementation verification remains required.
 
@@ -29,37 +55,37 @@ The cache-inclusive median worker and verifier totals were 751,906 and 450,807 t
 
 ## Evidence before changing the writing defaults
 
-1. After A and B pass, review the anonymisation and run a two-paper offline rehearsal. Keep the source, revision, extraction method, citation, focus, prompt hashes, model, effort, route, output ceiling and attempt IDs in a private manifest. Confirm no writes to production state, mirrors or site staging. Supply a separately reviewed subscription-only callback before live use.
+1. After C and D pass, review the anonymisation and run a two-paper offline rehearsal. Keep the source, revision, extraction method, citation, focus, prompt hashes, model, effort, route, output ceiling and attempt IDs in a private manifest. Confirm no writes to production state, mirrors or site staging. Review the adapter and quota limits with the operator before executing a live trial. Only the reader directory goes to reviewers. Keep each key private until scoring is complete.
 2. Agree a quota limit and select 10–12 papers across empirical, conceptual, survey and mixed work, including tables, long documents, caveats and negative results. Reserve papers for a final check after tuning. Include one simulation where final values can be mistaken for improvements. Freeze the set before scoring.
 3. For each model and paper call the two prompts once each. Compare both first drafts under strict and advisory checks. Keep the raw text, unique receipts, warnings, failures, latency and token use. Count each generation once. The policies may give identical reader text. Collapse duplicates for readers, then compare review rates separately. Randomise the labels per paper and withhold the key from readers. Do not infer a writing gain from fewer lint errors.
 4. Before unblinding, have a reader rank clarity, specificity, repetition and usefulness and an independent reviewer compare claims, units, denominators, uncertainty, limitations and citation support with the original. Record page-level evidence and ties. Keep failed comparisons in the denominator. Separately replay any proposed repairs and diff factual changes. A material unsupported claim, lost caveat or rendering regression blocks automatic promotion. Bring paired results and examples to the operator for prompt, policy and model selection.
 
 ## Later work to card when the inputs exist
 
-### Complete the runtime and evidence checks
+### Remaining runtime and evidence checks after C and D
 
-After A, compare the active call sites against `docs/design/provider-routes.md` and cards 22–25, 33–38 and 48. Reuse the planner, adapters, receipt ledger and transaction code. Take one route at a time. Prove subscription, estimated API equivalent, actual paid calls and unknown usage remain distinct through synthesis, repair, lanes and vision. Check mixed credentials, exhaustion and interruption with offline fixtures. Keep paid fallback manual.
+After C and D, compare the active call sites against `docs/design/provider-routes.md` and cards 22–25, 33–38 and 48. Reuse the planner, adapters, receipt ledger and transaction code. Take one route at a time. Prove subscription, estimated API equivalent, actual paid calls and unknown usage remain distinct through synthesis, repair, lanes and vision. Check mixed credentials, exhaustion and interruption with offline fixtures. Keep paid fallback manual.
 
 Before concurrent runs, bind source digest, model, prompt, decision and assets to each attempt. Detect truncated-slug collisions before replacing either file. Merge only cache deltas. Rehearse migration on copies, preserve unknown outcomes for review and recover only proven unfinished work. Show crash and resume without duplicate paid calls, stale overrides or lost completed items. Then compare bounded concurrency and optional lanes on matched papers using quality, elapsed time and quota per accepted article.
 
 Before any relaxed default, add evidence checks for sign, unit, baseline versus delta, denominator and pill continuation. A sample of 20 people cannot substantiate 20% growth. Avoid replacing a disputed quantity with an unrelated body number. Keep valid technical terms such as “robust regression”. Test factual preservation through repair with original evidence available.
 
-### C · Figures, charts and explanations
+### E · Figures, charts and explanations
 
-Start with `docs/design/figure-locator.md` and `docs/design/chart-value-gate.md`, the reviewed follow-ups and a licensed fixture set. Record failures by source type and label. Keep private papers outside the repository.
+Start with `docs/design/figure-locator.md` and `docs/design/chart-value-gate.md`, current dev and a licensed fixture set. Record failures by source type and label. Keep private papers outside the repository.
 
 - Original figures need the actual request source and pin carried through every route, even when the model omits a request. Prefer embedded assets and caption-based candidates before targeted vision. Re-extract without another synthesis. Check crops for lost legends, extraneous caption strips, ambiguous panels, readable mobile size and consistent sidecar hashes.
 - Quantitative charts need paired evidence. Reproduce the RuBench Table 6 case on page 11 where exchanging 75.8 and 30.3 still passed, and the ClawArena-Team Table 3 case on page 6 where all 12 cost/score pairs were present but rejected. Check row and column labels, units and both scatter coordinates. Run in report-only mode over the corpus and review false accepts and rejects before enforcement or retiring the six-point rule.
 - For explanatory diagrams reuse Research Sweeper’s versioned Graphviz specification and Promo Flow’s generator. Start with supported processes, cycles and decisions. Require source attribution, an explanatory label, useful alternative text and a readable fallback. Review architecture examples before extending the grammar. Never accept arbitrary generated DOT or SVG. Coordinate both stored contracts and readers before emitting a new field.
 
-### D · Promo Flow approval
+### F · Promo Flow approval
 
 After 51 and agreement on the asset contract, inventory published HTML, JSON and assets by folder and slug. Baseline at Promo Flow `f3f9ceab` was 54 listed articles, 5 native plus 48 migrated with readable JSON. The West local verifier article was HTML-only. The Wang enterprise benchmark JSON had no matching HTML. Confirm their intended disposition before backfill.
 
 Share the development admin approval logic with a dry-run capable CLI. Validate the actual article and asset hashes, regenerate HTML for the intended destination, refuse accidental replacement and retain staged inputs on failure. Test identical re-import, interrupted writes, duplicate slugs across folders and missing sidecars. Verify topic placement, concept graph, search and production build separately from release. Keep article approval distinct from research sweep approval.
 
-### E · Searchable PDFs in Promo Flow
+### G · Searchable PDFs in Promo Flow
 
-Prototype against existing structured articles once the inventory is known. Full coverage needs D and the final C visual contract. Reuse the offline research PDF typography, pagination, tables, graphic reader, fingerprint cache and delivery manifest. Build the document from validated article JSON in reader order. Use folder-aware identities, a separate manifest and offline numerical charts. Include lead figures, selectable diagram labels, citations and source links. No extra model call.
+Prototype against existing structured articles once the inventory is known. Full coverage needs F and the final E visual contract. Reuse the offline research PDF typography, pagination, tables, graphic reader, fingerprint cache and delivery manifest. Build the document from validated article JSON in reader order. Use folder-aware identities, a separate manifest and offline numerical charts. Include lead figures, selectable diagram labels, citations and source links. No extra model call.
 
 Prove text and visual parity on native, legacy, long table, chart, diagram and missing-asset cases. Check page breaks, figure legibility, links, asset-only cache invalidation, stale removal, failed builds and inline versus download delivery. Offer links only for validated outputs. Record uncovered articles explicitly and inspect representative PDFs before any release.
