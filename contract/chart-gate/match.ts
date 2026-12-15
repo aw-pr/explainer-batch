@@ -94,6 +94,32 @@ function tableRegion(page: PageText, caption: number, tokens: NumberToken[]): Se
   return new Set(down.numeric ? down.lines : scan(-1).lines);
 }
 
+// Two values exchanged between rows that their distinct x labels each identify must not reach tier B.
+function exchangedRows(
+  entries: { value: number; index: number }[],
+  labels: (string | number)[],
+  page: PageText,
+  unit: NumberToken[],
+  matches: (value: number, token: NumberToken) => boolean,
+): number[] {
+  const unitLines = [...new Set(unit.map(token => token.line))];
+  const rows = entries.map(({ index }) => new Set(unitLines.filter(line => labelMatches(page.lines[line], labels[index]))));
+  const onRows = (value: number, lines: Set<number>): boolean =>
+    unit.some(token => lines.has(token.line) && matches(value, token));
+  for (const [i, a] of entries.entries()) {
+    for (const [j, b] of entries.entries()) {
+      if (j <= i || String(labels[a.index]).trim() === String(labels[b.index]).trim()) continue;
+      const own = rows[i];
+      const other = rows[j];
+      if (own.size === 0 || other.size === 0 || [...own].some(line => other.has(line))) continue;
+      if (!onRows(a.value, own) && onRows(a.value, other) && !onRows(b.value, other) && onRows(b.value, own)) {
+        return [a.value, b.value];
+      }
+    }
+  }
+  return [];
+}
+
 function normaliseText(text: string): string {
   return text.replace(/(\p{L})-[\t ]*\r?\n[\t ]*(?=\p{L})/gu, '$1').replace(/\s+/g, ' ').trim();
 }
@@ -146,9 +172,13 @@ export function matchSeries(
           && columns.flat().some(start => columns.every(candidates => candidates.some(token =>
             token.column >= start.column && token.column <= start.column + 12)));
         if (row || column) verdict = { pass: true, tier: 'A', unmatched: [] };
-        else if (values.length >= 3 && values.every(value => unit.some(token => token.sig >= 3 && matches(value, token)))) {
-          verdict = { pass: true, tier: 'B', unmatched: [] };
-        } else verdict = fail('Values do not satisfy table layout or tier B precision', unmatched);
+        else {
+          const exchanged = series.values ? exchangedRows(entries, chart.x.values, page, unit, matches) : [];
+          if (exchanged.length > 0) verdict = fail('Values are exchanged between labelled table rows', exchanged);
+          else if (values.length >= 3 && values.every(value => unit.some(token => token.sig >= 3 && matches(value, token)))) {
+            verdict = { pass: true, tier: 'B', unmatched: [] };
+          } else verdict = fail('Values do not satisfy table layout or tier B precision', unmatched);
+        }
       }
     } else if (kind === 'text') {
       const fragment = normaliseText(ref);
