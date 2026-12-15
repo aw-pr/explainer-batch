@@ -21,6 +21,8 @@ export function parseEnvFile(filePath: string): Record<string, string> {
   return values;
 }
 
+const loadedSources = new Map<string, Readonly<Record<string, string>>>();
+
 /**
  * Fill-only dotenv loader. Reads `.env.local` then `.env` from the repo root
  * and sets each key into `process.env` ONLY if it is currently unset.
@@ -32,9 +34,21 @@ export function parseEnvFile(filePath: string): Record<string, string> {
  */
 export function loadDotEnv(rootDir: string = path.join(__dirname, '..')): void {
   for (const fileName of ['.env.local', '.env']) {
-    const parsed = parseEnvFile(path.join(rootDir, fileName));
+    const filePath = path.resolve(rootDir, fileName);
+    const parsed = parseEnvFile(filePath);
+    loadedSources.set(filePath, Object.freeze({ ...parsed }));
     for (const [key, value] of Object.entries(parsed)) {
       if (process.env[key] === undefined) process.env[key] = value;
     }
   }
+}
+
+/**
+ * Every value each loaded dotenv file declared, including the ones the
+ * fill-only loader skipped because the variable was already set (even to an
+ * empty string). Admission checks use this to see credentials a shell value
+ * masks from `process.env`.
+ */
+export function loadedDotEnvSources(): ReadonlyArray<Readonly<Record<string, string>>> {
+  return [...loadedSources.values()];
 }

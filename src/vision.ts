@@ -10,6 +10,7 @@ import {
   type ProviderMessageResponse,
   type ProviderName,
 } from './providers';
+import { activeSubscriptionPolicy, assertSubscriptionProvider } from './sync-policy';
 
 /**
  * Provider-agnostic single-shot vision call used by figure selection.
@@ -19,6 +20,8 @@ import {
  * via the Agent SDK; OpenAI via the codex CLI) and only falls back to the
  * metered API when no subscription session is present. The route can be pinned
  * with FIGURE_VLM_ROUTE for testing or when the user explicitly wants the API.
+ * An admitted subscription sync policy overrides all of this: vision then runs
+ * only on the admitted provider's subscription transport, with no API fallback.
  */
 export type VisionRoute = 'auto' | 'subscription' | 'api';
 
@@ -190,8 +193,11 @@ export async function runVision(opts: VisionCallOptions): Promise<VisionResult> 
       path: downscaleLongEdge(img.path, VISION_MAX_LONG_EDGE, path.join(capDir, `cap-${i}${path.extname(img.path) || '.png'}`)) ?? img.path,
     }));
 
+    const policy = activeSubscriptionPolicy();
+    if (policy) assertSubscriptionProvider(policy, opts.provider);
+
     if (opts.provider === 'claude') {
-      const decided = claudeRoute(route);
+      const decided = policy ? 'subscription' : claudeRoute(route);
       const content = buildClaudeContent(opts.prompt, capped);
       if (decided === 'subscription') {
         const provider = new ClaudeProvider();
@@ -203,7 +209,7 @@ export async function runVision(opts: VisionCallOptions): Promise<VisionResult> 
       return { ...res, route: 'api', provider: 'claude' };
     }
 
-    const decided = openaiRoute(route);
+    const decided = policy ? 'subscription' : openaiRoute(route);
     const provider = new OpenAIProvider();
     if (decided === 'subscription') {
       const flat = `${opts.system}\n\n${opts.prompt}${labelManifest(capped)}`;
@@ -220,6 +226,8 @@ export async function runVision(opts: VisionCallOptions): Promise<VisionResult> 
 
 /** Resolves which provider services figure vision, independent of the synthesis run. */
 export function resolveVisionProvider(): ProviderName {
+  const policy = activeSubscriptionPolicy();
+  if (policy) return policy.visionProvider;
   const raw = (process.env.FIGURE_VLM_PROVIDER ?? '').toLowerCase();
   if (raw === 'openai') return 'openai';
   if (raw === 'claude') return 'claude';
@@ -233,6 +241,7 @@ export function resolveVisionProvider(): ProviderName {
 
 /** True when at least one vision route is configured — lets callers skip silently otherwise. */
 export function visionAuthAvailable(): boolean {
+  if (activeSubscriptionPolicy()) return true;
   return hasClaudeOAuth() || hasAnthropicApiKey() || parseOpenAIAuthMode() !== 'none';
 }
 

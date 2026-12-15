@@ -1,6 +1,6 @@
 # Simple explainers from long-form academic publications
 
-**Turn research PDFs into structured JSON explainer articles using the Claude or OpenAI batch/sync APIs.**
+**Turn research PDFs into structured JSON explainer articles using the Claude or OpenAI batch APIs, or a subscription-only sync run.**
 
 ![Node](https://img.shields.io/badge/node-22%2B-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Tests](https://img.shields.io/badge/tests-229%20passing-brightgreen) ![Status](https://img.shields.io/badge/status-usable-brightgreen)
 
@@ -12,8 +12,8 @@
   optional self-contained `output/<slug>.html`. Articles that still have
   issues after repair go to `output/review/` instead.
 - **Cost:** uses the Claude Message Batches API / OpenAI Batch API (50%
-  discount) or a synchronous path for fast single runs. Subscription-first
-  routing keeps cost low.
+  discount) or a synchronous path for fast single runs that bills only
+  subscriptions (Claude OAuth or a Codex ChatGPT login), never an API key.
 - **Determinism:** model schema drift is normalised after generation. Figures
   come from the source, never hallucinated or generated: a local PDF's own
   embedded image when the match is unambiguous, otherwise a vision model's
@@ -89,7 +89,8 @@ entirely optional.
 ```bash
 npm install
 cp .env.example .env
-# edit .env: set ANTHROPIC_API_KEY and/or OPENAI_API_KEY
+# edit .env: set ANTHROPIC_API_KEY and/or OPENAI_API_KEY for API batch
+# (sync refuses a same-provider key; see Auth routes)
 
 # Verify the setup offline (no API calls): every provider tier resolves and has a pricing row
 npm run smoke
@@ -105,10 +106,12 @@ npm run process -- --provider claude
 # or OpenAI batch; needs OPENAI_API_KEY:
 npm run process -- --provider openai
 
-# or a fast synchronous run, no batch wait. OpenAI sync uses Codex CLI auth or
-# OPENAI_API_KEY; Claude sync (--provider claude --sync) needs only
-# CLAUDE_CODE_OAUTH_TOKEN. See Auth routes.
+# or a fast synchronous run on a subscription, no batch wait. Sync never uses
+# an API key: OpenAI sync runs on the Codex ChatGPT login (`codex login`) and
+# refuses OPENAI_API_KEY; Claude sync runs on CLAUDE_CODE_OAUTH_TOKEN and
+# refuses ANTHROPIC_API_KEY. See Auth routes.
 npm run process -- --provider openai --sync
+PROVIDER=claude EXTRA_ARGS=--sync SESSION_NAME=explainer-claude-sync npm run process:secure:tmux
 ```
 
 `.env` is loaded **fill-only** (`src/env.ts`): a value there is used only if the
@@ -148,7 +151,7 @@ in a detached tmux session with a sanitised environment. If `op-fetch` or
 | `npm run poll` | Poll the latest pending batch and save results when ready |
 | `npm run poll -- <batch-id>` | Poll a specific batch by ID |
 | `npm run status` | Show all batches, per-request results, token counts |
-| `npm run process -- --sync` | Run synchronously (no batch queue) |
+| `npm run process -- --sync` | Run synchronously on a subscription (no batch queue, never an API key) |
 | `npm run export-html -- --input-dir output` | Re-render HTML from existing JSON (needs `WEBSITE_REPO`) |
 | `npm run render-html -- <json> [--out <html>]` | Render one explainer JSON to a standalone HTML file (needs `WEBSITE_REPO`) |
 | `npm run reextract -- <json> <pdf-or-url> [figure-label] [--caption "…"] [--alt "…"] [--page N]` | Still a v1 tool: it writes an inline `image` block and does not update a v2 `lead_figure` sidecar. Re-runs VLM figure extraction and patches the JSON in place |
@@ -208,9 +211,10 @@ All variables are optional except a provider credential. Set them in `.env`,
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | Claude batch / API | unset |
-| `OPENAI_API_KEY` | OpenAI batch / API | unset |
+| `ANTHROPIC_API_KEY` | Claude batch / API; refused by Claude sync | unset |
+| `OPENAI_API_KEY` | OpenAI batch / API; refused by OpenAI sync | unset |
 | `CLAUDE_CODE_OAUTH_TOKEN` | Claude Max/Pro sync route | unset |
+| `CODEX_HOME` | Codex auth directory for OpenAI sync | `~/.codex` |
 | `PROVIDER` | Default provider when no `--provider` flag | `claude` |
 | `OPENAI_USE_LANES` | OpenAI lane mode: `1`, `true` or `yes` (case-insensitive) splits each paper into four lanes; a failed lane fails that paper | unset: one call per paper with the full document |
 | `MODEL_BATCH` `MODEL_LANE` `MODEL_SYNTHESIS` `MODEL_REPAIR` | Per-stage model overrides | see below |
@@ -242,9 +246,46 @@ Fable runs once per paper, so its cost multiplies by paper count.
 | Route | Credential | Notes |
 |---|---|---|
 | Claude batch | `ANTHROPIC_API_KEY` | 50% discount, ~1h turnaround |
-| Claude sync | `CLAUDE_CODE_OAUTH_TOKEN` | Max/Pro quota; mixed OAuth+API-key env is rejected |
+| Claude sync | `CLAUDE_CODE_OAUTH_TOKEN` | Max/Pro quota; refuses `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` |
 | OpenAI batch | `OPENAI_API_KEY` | one explainer request per paper |
-| OpenAI sync | Codex CLI auth (no key fetched) or `OPENAI_API_KEY` | fast single runs, no batch wait |
+| OpenAI sync | Codex ChatGPT login (`codex login`) | fast single runs, no batch wait; refuses any OpenAI API key |
+
+The two routes, side by side:
+
+```bash
+# Sync: subscriptions only
+npm run process -- --provider openai --sync
+PROVIDER=claude EXTRA_ARGS=--sync SESSION_NAME=explainer-claude-sync npm run process:secure:tmux
+
+# API batch: omit --sync
+npm run process -- --provider openai
+npm run process -- --provider claude
+```
+
+**Sync is subscription-only by default, with no opt-out.** Before
+preprocessing or touching `state.json`, `--sync` exits 1, naming each problem,
+when the run provider (or the figure-vision provider) has:
+
+- no valid subscription login: OpenAI needs a ChatGPT-mode Codex auth file
+  with a non-blank access token at `$CODEX_HOME/auth.json` (default
+  `~/.codex/auth.json`); Claude needs `CLAUDE_CODE_OAUTH_TOKEN`;
+- a same-provider API credential, alone or alongside the login. For OpenAI
+  that is `OPENAI_API_KEY` or `CODEX_API_KEY` in the shell, `.env` or
+  `.env.local`, or `OPENAI_API_KEY` inside the Codex auth file. For Claude it
+  is `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`. To run sync, remove the
+  key from each place (for the Codex file: `codex logout`, then `codex login`
+  with ChatGPT) and supply it only to batch runs, for example through the
+  secure tmux route;
+- a metered stage pin: `REPAIR_ROUTE` or `VISION_ROUTE` other than
+  `subscription-cli`, or `FIGURE_VLM_ROUTE=api`;
+- a figure-vision override (`VISION_PROVIDER` / `FIGURE_VLM_PROVIDER`)
+  pointing at a provider that has no subscription login or also has an API
+  key. Figure vision otherwise uses the run provider.
+
+Synthesis, repair, optional OpenAI lanes and figure selection and verification
+then stay on the subscription. A key that appears mid-run is ignored. An
+exhausted quota or a changed login errors that paper, or drops its optional
+figure, and never falls back to the API.
 
 1Password is optional and orthogonal to the route: see the headless route
 above and `docs/SECURITY.md`.
@@ -303,7 +344,7 @@ sync; schema changes must land in both repos.
 | `Website HTML export skipped (WEBSITE_REPO not set)` | Expected when not using the website integration. Not an error. |
 | No `lead_figure` in the JSON | The model set `figure_request` to null (nothing is recorded), or extraction failed and the reason is in `metadata.quality.dropped`: no vision auth configured (`FIGURE_VLM_*` / subscription session), poppler not installed, no suitable figure found, or (for URLs) Playwright/Chromium not installed. |
 | `✗ <id>: INVALID_JSON: …` or `INVALID_ARTICLE: …` | The model output could not be parsed or validated into an article; the raw text is saved to `<output dir>/<date>_<slug>_error.txt`. |
-| Claude run rejected for mixed auth | Both `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_API_KEY` were set for a sync run. Use the secure tmux route or unset one. |
+| `Refusing <provider> sync before any work` | Sync found an API credential or a metered stage pin, or no subscription login. Each listed problem names its fix. Remove the key from the shell, `.env` and `.env.local` (and the Codex auth file), unset the pin, or omit `--sync` for API batch. For Claude, the secure tmux route supplies only the OAuth token. |
 | `op-fetch is not installed` | Not fatal: the secure wrapper falls back to `.env`. Only the 1Password route needs `op-fetch`. |
 
 </details>

@@ -16,6 +16,7 @@ import { getModelConfig, OPENAI_LANES, laneCustomId, parseLaneCustomId, type Ope
 import type { InputItem } from './preprocess';
 import { ClaudeProvider, OpenAIProvider, detectClaudeAuthMode, isFatalHttpError, openAIJsonSchemaFormat, type ClaudeAuthMode, type ProviderName, type ProviderMessageResponse, type ProviderBatchStatus } from './providers';
 import { wireSchema, structuredOutputEnabled } from './wire-schema';
+import { activeSubscriptionPolicy } from './sync-policy';
 
 // Optional shared batch-dashboard integration. Defaults to `<repo>/jobs`;
 // override with EXPLAINER_JOBS_DIR. Job-file writes are best-effort: if the
@@ -914,14 +915,15 @@ async function collectOpenAILocal(batchState: BatchState): Promise<void> {
 
 async function runClaudeSync(batchId: string, items: InputItem[]): Promise<void> {
   const modelConfig = getModelConfig('claude');
-  const authMode = detectClaudeAuthMode(true);
+  const subscriptionOnly = activeSubscriptionPolicy() !== null;
+  const authMode: ClaudeAuthMode = subscriptionOnly ? 'claude_cli' : detectClaudeAuthMode(true);
   if (authMode !== 'claude_cli') {
     throw new Error(
       'Sync mode runs only on the Claude max-plan OAuth route (CLAUDE_CODE_OAUTH_TOKEN). ' +
       'Use batch mode (drop --sync) for ANTHROPIC_API_KEY.'
     );
   }
-  const client = getClaudeClient();
+  const client = subscriptionOnly ? new ClaudeProvider() : getClaudeClient();
   const freshState = readState();
   const freshBatch = getBatchById(freshState, batchId);
   if (!freshBatch) return;
@@ -963,6 +965,9 @@ async function runOpenAISync(batchId: string, items: InputItem[]): Promise<void>
   const modelConfig = getModelConfig('openai');
   const client = getOpenAIClient();
   const mode = client.authMode();
+  if (activeSubscriptionPolicy() && mode !== 'codex_cli') {
+    throw new Error('The Codex ChatGPT login is no longer valid; subscription sync stops rather than using an API key. Run `codex login` and retry.');
+  }
   if (mode === 'none') {
     throw new Error('OpenAI auth not configured. Set OPENAI_API_KEY or log in with codex chatgpt auth.');
   }
@@ -1120,6 +1125,10 @@ async function runOpenAISync(batchId: string, items: InputItem[]): Promise<void>
 }
 
 export async function runSync(provider: ProviderName, items: InputItem[]): Promise<string> {
+  const policy = activeSubscriptionPolicy();
+  if (policy && policy.provider !== provider) {
+    throw new Error(`Subscription sync was admitted for ${policy.provider}, not ${provider}.`);
+  }
   const claudeModels = getModelConfig('claude');
   const openaiModels = getModelConfig('openai');
   const lanesEnabled = useOpenAILanes();

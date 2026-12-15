@@ -4,6 +4,10 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { structuredOutputEnabled } from './wire-schema';
+import {
+  activeSubscriptionPolicy, codexLoginState, isolatedCodexHome, subscriptionChildEnv, withoutPaidCredentials,
+  type SubscriptionPolicy,
+} from './sync-policy';
 
 export const PROVIDER_NAMES = ['claude', 'openai'] as const;
 export type ProviderName = (typeof PROVIDER_NAMES)[number];
@@ -115,6 +119,9 @@ function hasCodexChatGPTAuth(): boolean {
 
 // ESM-only package in a CommonJS repo — opaque import keeps TS emitter from rewriting it
 const agentSdkImport = new Function('m', 'return import(m)') as (m: string) => Promise<{ query: ClaudeAgentQuery }>;
+
+/** Loader for the Agent SDK; replaceable so offline tests can observe the child options. */
+export const claudeAgentSdk = { load: agentSdkImport };
 
 type ClaudeSdkUserMessage = {
   type: 'user';
@@ -316,7 +323,9 @@ export class ClaudeProvider {
     // one-shot synthesis and could exhaust maxTurns on large PDFs, which
     // surfaced as `error_max_turns`. Inlining mirrors the proven API path
     // (buildClaudeRequestContent), so PDFs and URLs are handled identically.
-    const mod = await agentSdkImport('@anthropic-ai/claude-agent-sdk');
+    const policy = activeSubscriptionPolicy();
+    const env = policy ? subscriptionChildEnv(policy, 'claude') : withoutPaidCredentials();
+    const mod = await claudeAgentSdk.load('@anthropic-ai/claude-agent-sdk');
     async function* singleTurn(): AsyncIterable<ClaudeSdkUserMessage> {
       yield { type: 'user', message: { role: 'user', content }, parent_tool_use_id: null };
     }
@@ -329,6 +338,7 @@ export class ClaudeProvider {
         permissionMode: 'bypassPermissions',
         maxTurns: 1,
         settingSources: [],
+        env,
       },
     });
 
@@ -392,13 +402,22 @@ export class OpenAIProvider {
   readonly name: ProviderName = 'openai';
   private readonly baseUrl: string;
   private readonly apiKey: string | null;
+  private readonly policyActive: boolean;
+  private readonly subscription: SubscriptionPolicy | null;
 
   constructor(baseUrl = 'https://api.openai.com/v1') {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
-    this.apiKey = parseOpenAIApiKey();
+    const policy = activeSubscriptionPolicy();
+    this.policyActive = policy !== null;
+    this.subscription = policy?.bindings.openai ? policy : null;
+    this.apiKey = policy ? null : parseOpenAIApiKey();
   }
 
   authMode(): OpenAIAuthMode {
+    if (this.subscription) {
+      return codexLoginState(this.subscription.codexAuthFile!) === 'chatgpt' ? 'codex_cli' : 'none';
+    }
+    if (this.policyActive) return 'none';
     if (this.apiKey) return 'api_key';
     if (hasCodexChatGPTAuth()) return 'codex_cli';
     return 'none';
@@ -613,11 +632,13 @@ export class OpenAIProvider {
     }
 
     if (this.authMode() !== 'codex_cli') {
-      throw new Error('OpenAI auth not configured. Configure OPENAI_API_KEY or login with codex chatgpt auth.');
+      throw new Error(this.policyActive
+        ? 'The Codex ChatGPT login is no longer valid; subscription sync stops rather than using an API key. Run `codex login` and retry.'
+        : 'OpenAI auth not configured. Configure OPENAI_API_KEY or login with codex chatgpt auth.');
     }
 
     const prompt = `${instructions}\n\n${flattenInputForCodex(input)}`;
-    const result = await runViaCodexCli(model, prompt, useSearch);
+    const result = await runViaCodexCli(model, prompt, useSearch, [], CODEX_DEFAULT_TIMEOUT_MS, this.subscription);
     return result;
   }
 
@@ -626,10 +647,10 @@ export class OpenAIProvider {
    * this attaches real images via `codex exec -i <file>` rather than flattening
    * them to text, so the model actually sees the rendered pages. Billed against
    * the ChatGPT plan, not the API. Independent of `authMode()` — codex reads its
-   * own `~/.codex/auth.json`, so this works even when an API key is also present.
+   * own auth file, and the child never inherits a parent API key.
    */
   async createVisionViaCodex(model: string, prompt: string, imagePaths: string[]): Promise<ProviderMessageResponse> {
-    return runViaCodexCli(model, prompt, false, imagePaths, CODEX_VISION_TIMEOUT_MS);
+    return runViaCodexCli(model, prompt, false, imagePaths, CODEX_VISION_TIMEOUT_MS, this.subscription);
   }
 }
 
@@ -664,7 +685,29 @@ function flattenInputForCodex(input: Array<{ role: 'user'; content: Array<Record
   return parts.join('\n\n');
 }
 
-async function runViaCodexCli(model: string, prompt: string, useSearch: boolean, imagePaths: string[] = [], timeoutMs: number = CODEX_DEFAULT_TIMEOUT_MS): Promise<ProviderMessageResponse> {
+/**
+ * Under a subscription policy the child gets an allowlisted environment and a
+ * private CODEX_HOME holding only the admitted ChatGPT login; outside one it
+ * still never inherits a metered-API credential.
+ */
+async function runViaCodexCli(
+  model: string, prompt: string, useSearch: boolean, imagePaths: string[] = [],
+  timeoutMs: number = CODEX_DEFAULT_TIMEOUT_MS, policy: SubscriptionPolicy | null = null,
+): Promise<ProviderMessageResponse> {
+  if (!policy) return spawnCodex(model, prompt, useSearch, imagePaths, timeoutMs, withoutPaidCredentials());
+  const home = isolatedCodexHome(policy);
+  try {
+    return await spawnCodex(model, prompt, useSearch, imagePaths, timeoutMs,
+      { ...subscriptionChildEnv(policy, 'openai'), CODEX_HOME: home.dir });
+  } finally {
+    home.cleanup();
+  }
+}
+
+async function spawnCodex(
+  model: string, prompt: string, useSearch: boolean, imagePaths: string[], timeoutMs: number,
+  env: Record<string, string>,
+): Promise<ProviderMessageResponse> {
   const outputPath = path.join(os.tmpdir(), `explainer-codex-${Date.now()}.txt`);
   const imageArgs = imagePaths.flatMap(p => ['--image', p]);
   const args = [
@@ -686,7 +729,7 @@ async function runViaCodexCli(model: string, prompt: string, useSearch: boolean,
   const stderrChunks: Buffer[] = [];
 
   await new Promise<void>((resolve, reject) => {
-    const child = spawn('codex', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn('codex', args, { stdio: ['ignore', 'pipe', 'pipe'], env });
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       reject(new Error(`codex exec timed out after ${Math.round(timeoutMs / 1000)}s (killed)`));
