@@ -353,6 +353,53 @@ charts below the production minimum. It neither applies nor changes
 (three or more values, each with three or more significant digits) is
 unchanged.
 
+## Offline draft replay (report-only)
+
+`scripts/offline-replay.ts` rehearses a directory of stored v2 drafts
+against their local PDFs in one read-only pass. It combines the chart
+evidence sweep, the local figure capture and the unsupported-quantity
+lint, and reports every draft, including drafts with no charts.
+
+```sh
+node -r ts-node/register scripts/offline-replay.ts \
+  --articles <dir of *_explainer.json> --pdf-dir <dir of source PDFs>
+```
+
+Arguments, article discovery and validation are the sweep's: both flags
+are required, environment defaults (`EXPLAINER_OUTPUT_DIR`,
+`EXPLAINER_INPUT_DIR`) are never used, only flat `*_explainer.json` files
+are read, and the PDF must pass the sweep's bare-basename, inside
+`--pdf-dir` rule. Bad arguments exit 2, a malformed or symlinked article
+exits 1, and both leave stdout empty. Findings exit 0.
+
+Stdout is one JSON array ordered by article file name, with one object
+per draft holding exactly these keys:
+
+| Key | Contents |
+|---|---|
+| `file` | Article basename. |
+| `charts` | The draft's complete sweep rows, unchanged and in chart order (`[]` for a chartless draft). |
+| `figure` | `{status: "available", label, page, sha256}` when `captureLocalFigure` finds the requested figure in the safe source PDF; `sha256` is the lowercase hex digest of the captured bytes. Otherwise only `{status: "unavailable"}`. |
+| `blockers` | The current `number-not-in-body` issues from `lintStyle`, in lint order, each with `check`, `path` and `message`. |
+
+The output holds no absolute path, paper text or image bytes, and two runs
+over the same inputs print the same report.
+
+Limitations:
+
+- Nothing is saved: no article, sidecar, state, staging or mirror write.
+  The only disk use is the capture tools' self-cleaning temporary scratch.
+- Capture is the deterministic local path only (single embedded image,
+  then a bounded vector region). There is no vision fallback, so
+  `unavailable` can mean a figure a full save would still find. A source
+  that is missing, a URL or unsafe is not captured at all.
+- The figure entry reflects a fresh capture, not the draft's stored
+  `lead_figure` or `quality` metadata, which may be stale.
+- `blockers` covers only unsupported headline and pill quantities.
+  Dashes, spelling and banned wording are not reported, and an empty list
+  does not mean the draft passes every save check.
+- The sweep's chart limitations above apply unchanged.
+
 ## Dependencies
 
 - **poppler** (`pdftoppm`, `pdfinfo`, plus `pdftotext`, `pdfimages` and
