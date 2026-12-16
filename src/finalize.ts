@@ -8,7 +8,7 @@ import { buildWireRepairInstruction, chartIssues, isChartIssue } from './quality
 import { MAX_REPAIR_ATTEMPTS } from './repair';
 import { lintStyle } from './style-lint';
 import { assetFileName, imageSize, sniffImageType } from './figure-locator/asset';
-import { parseLabel } from './figure-locator/label';
+import { labelsEqual, parseLabel } from './figure-locator/label';
 
 export interface FigureAsset {
   label: string;
@@ -34,6 +34,8 @@ export interface FinalizeContext {
   };
   repair?: (instruction: string, payload: string) => Promise<NormalizedResult>;
   figure?: (wire: ModelOutputV2, itemKey: string) => Promise<FigureAsset | null>;
+  /** The originating request's image pin; it names the figure the hook locates. */
+  figurePin?: string;
   persist?: typeof persistArtefact;
   stylePolicy?: 'advisory';
 }
@@ -245,6 +247,20 @@ interface FigureProgress {
   dropped?: string;
 }
 
+/**
+ * The figure the hook should locate: an explicit pin wins over a different
+ * model label or a null request, and the stored wire keeps the model's own.
+ */
+export function effectiveFigureRequest(
+  request: ModelOutputV2['figure_request'], pin: string | undefined,
+): ModelOutputV2['figure_request'] {
+  if (!pin?.trim()) return request;
+  const pinned = parseLabel(pin);
+  const modelLabel = request ? parseLabel(request.label) : null;
+  const same = pinned && modelLabel ? labelsEqual(pinned, modelLabel) : request?.label === pin;
+  return { label: pin, why: same && request ? request.why : '' };
+}
+
 function parseWire(text: string): unknown {
   try { return extractJson(text); } catch { return undefined; }
 }
@@ -351,11 +367,12 @@ export async function finalizeResult(
       };
     }
     let figure: FigureProgress | undefined;
-    if ((wire as ModelOutputV2).figure_request && context.figure) {
+    const figureRequest = effectiveFigureRequest((wire as ModelOutputV2).figure_request, context.figurePin);
+    if (figureRequest && context.figure) {
       figure = await checkpoints.get(`${key}:figure`) as FigureProgress | undefined;
       if (!figure) {
         try {
-          const asset = await context.figure(copy(wire) as ModelOutputV2, itemKey);
+          const asset = await context.figure({ ...copy(wire) as ModelOutputV2, figure_request: figureRequest }, itemKey);
           if (!asset) {
             figure = { asset: null, dropped: 'figure_request: no figure located' };
           } else if (!sniffImageType(asset.bytes)) {

@@ -9,7 +9,8 @@ import { extractFigureViaVlm } from './figure-vlm';
 import { locateEmbeddedFigure } from './figure-locator/pdf-embedded';
 import { buildFigureRequest } from './figure-locator/request';
 import { formatLabel } from './figure-locator/label';
-import { readState, type FigureCandidate } from './state';
+import type { ImageOverride } from './preprocess';
+import { readState, type FigureCandidate, type RequestState } from './state';
 import { loadDotEnv } from './env';
 
 // Fill-only .env load must run before the path consts below read process.env.
@@ -117,66 +118,32 @@ export function resolveSourcePdf(customId: string): string | null {
   return null;
 }
 
-function lookupImageOverride(customId: string): { source_figure?: string; caption?: string; alt_text?: string; pageHint?: number; forceRegionCrop?: boolean } | undefined {
-  try {
-    const state = readState();
-    // Iterate newest-first: when a paper is re-run, the most recent batch's
-    // override wins. Oldest-first would resurrect a stale figure directive
-    // from a superseded run.
-    for (let i = state.batches.length - 1; i >= 0; i--) {
-      const req = state.batches[i].requests[customId];
-      if (req?.imageOverride) return req.imageOverride;
-    }
-  } catch { /* ignore */ }
-  return undefined;
+/** The originating request's source, figure pin and page snapshot. */
+export interface FigureSourceRequest {
+  source: NonNullable<RequestState['source']>;
+  imageOverride?: ImageOverride;
+  figureCandidates?: FigureCandidate[];
+}
+
+function originatingPdf(source: FigureSourceRequest['source']): string | null {
+  const pdfPath = source.kind === 'url' ? source.cachedPdfPath : source.filePath;
+  return pdfPath && fs.existsSync(pdfPath) ? pdfPath : null;
 }
 
 /**
- * Recovers the original source URL for a URL-sourced explainer from state, so
- * the vision figure extractor can re-render the live page. Returns null for
- * local PDFs or when the request is not in state.
+ * The operator's image pin wins over the model's figure request. Every input
+ * comes from the originating request, never from other batches sharing the
+ * ID. Return bytes to the seam so extraction never changes the stored article.
  */
-function resolveSourceUrl(customId: string): string | null {
-  if (!customId.startsWith('explainer-url-')) return null;
-  try {
-    const state = readState();
-    for (let i = state.batches.length - 1; i >= 0; i--) {
-      const req = state.batches[i].requests[customId];
-      if (req?.source?.url) return req.source.url;
-      if (req?.input && /^https?:\/\//i.test(req.input)) return req.input;
-    }
-  } catch { /* ignore */ }
-  return null;
-}
-
-/**
- * Recovers the preprocess-captured DOM figure candidates for a URL-sourced
- * explainer from state, so collect can extract a figure from the persisted
- * asset URLs with no live page render. Returns undefined for local PDFs, when
- * the request predates this feature, or when the request is not in state.
- */
-function resolveFigureCandidates(customId: string): FigureCandidate[] | undefined {
-  try {
-    const state = readState();
-    for (let i = state.batches.length - 1; i >= 0; i--) {
-      const req = state.batches[i].requests[customId];
-      if (req?.figureCandidates) return req.figureCandidates;
-    }
-  } catch { /* ignore */ }
-  return undefined;
-}
-
-/**
- * The operator's image pin wins over the model's figure request. Return bytes
- * to the seam so extraction never changes the stored article directly.
- */
-export async function locateLeadFigure(wire: ModelOutputV2, customId: string): Promise<FigureAsset | null> {
+export async function locateLeadFigure(
+  wire: ModelOutputV2, customId: string, request: FigureSourceRequest,
+): Promise<FigureAsset | null> {
   if (!wire.figure_request) return null;
-  const override = lookupImageOverride(customId);
-  const pdfPath = resolveSourcePdf(customId);
-  const url = pdfPath ? null : resolveSourceUrl(customId);
+  const override = request.imageOverride;
+  const pdfPath = originatingPdf(request.source);
+  const url = !pdfPath && request.source.kind === 'url' ? request.source.url ?? null : null;
   if (!pdfPath && !url) return null;
-  const snapshotCandidates = url ? resolveFigureCandidates(customId) : undefined;
+  const snapshotCandidates = url ? request.figureCandidates : undefined;
   const native = locateEmbeddedFigure(buildFigureRequest({
     output: wire, override, source: { ...(pdfPath && { pdfPath }) },
   }));

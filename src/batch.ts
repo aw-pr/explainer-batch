@@ -317,7 +317,10 @@ async function saveThroughSeam(
         : { kind: 'pdf', ref: path.basename(source.filename ?? source.filePath ?? req.input) },
     },
     checkpoints: { get: key => checkpoints.get(key), put: (key, value) => { checkpoints.set(key, value); } },
-    figure: wire => locateLeadFigure(wire, receipt.customId),
+    figurePin: req.imageOverride?.source_figure,
+    figure: wire => locateLeadFigure(wire, receipt.customId, {
+      source, imageOverride: req.imageOverride, figureCandidates: req.figureCandidates,
+    }),
     repair: async (instruction, payload) => {
       const response = await repair(instruction, payload);
       return {
@@ -391,7 +394,7 @@ async function submitClaudeBatch(items: InputItem[]): Promise<BatchState> {
     model: modelConfig.batchModel,
     maxTokens: modelConfig.maxTokens,
     system: systemPrompt,
-    content: buildClaudeRequestContent(item, buildUserInstruction(expectedDate, item.focusHint, undefined, item.detectedCitation !== undefined)),
+    content: buildClaudeRequestContent(item, buildUserInstruction(expectedDate, item.focusHint, item.imageOverride?.source_figure, item.detectedCitation !== undefined)),
     jsonSchema: wireSchema('claude'),
   }));
 
@@ -502,7 +505,7 @@ async function submitOpenAIBatch(items: InputItem[]): Promise<BatchState> {
 
     const lines: string[] = [];
     for (const item of items) {
-      const userInstruction = buildUserInstruction(expectedDate, item.focusHint, undefined, item.detectedCitation !== undefined);
+      const userInstruction = buildUserInstruction(expectedDate, item.focusHint, item.imageOverride?.source_figure, item.detectedCitation !== undefined);
       if (lanesEnabled) {
         for (const lane of OPENAI_LANES) {
           const customId = laneCustomId(item.customId, lane);
@@ -729,7 +732,7 @@ async function collectOpenAI(batchState: BatchState): Promise<void> {
       .map(lane => `## ${lane}\n${laneMap![lane]}`)
       .join('\n\n');
 
-    const userInstruction = buildUserInstruction(expectedDate, req.focusHint, undefined, req.detectedCitation !== undefined);
+    const userInstruction = buildUserInstruction(expectedDate, req.focusHint, req.imageOverride?.source_figure, req.detectedCitation !== undefined);
 
     synthesisLines.push(JSON.stringify({
       custom_id: customId,
@@ -817,7 +820,7 @@ async function collectOpenAILocal(batchState: BatchState): Promise<void> {
   for (const [customId, req] of Object.entries(freshBatch.requests)) {
     if (req.type !== 'explainer') continue;
     const item = requestToInputItem(customId, req);
-    const userInstruction = buildUserInstruction(expectedDate, item.focusHint, undefined, item.detectedCitation !== undefined);
+    const userInstruction = buildUserInstruction(expectedDate, item.focusHint, item.imageOverride?.source_figure, item.detectedCitation !== undefined);
 
     try {
       let synthesis: ProviderMessageResponse;
@@ -935,7 +938,7 @@ async function runClaudeSync(batchId: string, items: InputItem[]): Promise<void>
   for (const item of items) {
     const req = freshBatch.requests[item.customId];
     if (!req) continue;
-    const userInstruction = buildUserInstruction(expectedDate, item.focusHint, undefined, item.detectedCitation !== undefined);
+    const userInstruction = buildUserInstruction(expectedDate, item.focusHint, item.imageOverride?.source_figure, item.detectedCitation !== undefined);
     try {
       const response = await client.createMessageViaCli(
         modelConfig.synthesisModel,
@@ -1028,7 +1031,7 @@ async function runOpenAISync(batchId: string, items: InputItem[]): Promise<void>
   for (const item of items) {
     const req = freshBatch.requests[item.customId];
     if (!req) continue;
-    const userInstruction = buildUserInstruction(expectedDate, item.focusHint, undefined, item.detectedCitation !== undefined);
+    const userInstruction = buildUserInstruction(expectedDate, item.focusHint, item.imageOverride?.source_figure, item.detectedCitation !== undefined);
 
     try {
       let synthesis: ProviderMessageResponse;
@@ -1181,7 +1184,7 @@ export async function runSync(provider: ProviderName, items: InputItem[], retry?
       result: 'pending',
       error: null,
       // Persisted like the batch path: figure extraction reads these back
-      // from state by customId, so dropping them silently ignores .focus.md
+      // from this request, so dropping them silently ignores .focus.md
       // figure pins and DOM figure candidates on sync runs.
       focusHint: item.focusHint,
       imageOverride: item.imageOverride,
