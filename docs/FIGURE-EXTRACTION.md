@@ -293,6 +293,66 @@ With recreation enabled and no pinned target, the picked figure may then
 be a diagram with no data to recover, which correctly falls back to the
 clip. Pin the figure with `recreate: Figure N` when you want specific data.
 
+## Chart evidence sweep (report-only)
+
+`scripts/chart-gate-sweep.ts` reports whether the charts in saved v2
+articles can be traced to their source PDFs. It changes nothing: it never
+edits, re-saves or drops a chart, writes no state, fetches no URL and does
+not gate any save. Its findings are evidence for a later decision, not an
+enforcement step.
+
+```sh
+TS_NODE_TRANSPILE_ONLY=1 npx ts-node scripts/chart-gate-sweep.ts \
+  --articles <dir of *_explainer.json> --pdf-dir <dir of source PDFs>
+```
+
+Both flags are required; there is no default directory. The sweep reads
+the `*_explainer.json` files directly inside `--articles` (no recursion,
+other files ignored) and validates each as a stored v2 article. One
+malformed or symlinked article refuses the whole run with exit 1 and no
+JSON on stdout; bad arguments exit 2. A chart's PDF is
+`metadata.source.ref` only when the source is `pdf`, the ref is a bare
+basename ending `.pdf`, and it resolves (after symlinks) to a regular file
+inside `--pdf-dir`. Page text comes from `pdftotext` through
+`src/page-text.ts`; nothing else is read.
+
+Stdout is one JSON array, ordered by article file name and then chart
+index, with one row per chart: `file` (basename), `index`, `verdict`,
+`hits` (structural rule ids) and `series` (the per-series `matchSeries`
+results, in series order). No absolute path or paper text is printed.
+Articles with no charts give no rows. Findings exit 0.
+
+| Verdict | Meaning |
+|---|---|
+| `rejected` | `rejectRules` found a structural hit; the series are not compared (`series` is empty). |
+| `matched` | Every series matched on a page with a usable text layer. |
+| `mismatch` | At least one series failed against a usable text layer. |
+| `unavailable` | No usable evidence: no source, a URL source, an unsafe or missing PDF, an absent or unusable text layer, or a series kind the matcher cannot check (`supplied`, `legacy`). |
+
+A mismatch on one series outranks a series without evidence, so such a
+chart is `mismatch`. A series that passes only on a page whose text layer
+is unusable leaves the chart `unavailable`, so a weak source never
+appears to support a chart.
+
+Limitations:
+
+- `matched` means the numbers are printed where the series cites them,
+  not that the chart is a faithful or useful reading of the paper.
+- A series that passes at tier B (`series[i].tier === "B"`) only found its
+  values somewhere in the table region, not on their labelled rows or
+  column. Review those by hand; tier B can still accept a relabelling the
+  exchanged-row check does not catch.
+- `mismatch` can be a matcher false negative (unusual table layout, a
+  value printed in another form) as well as a wrong chart.
+- `unavailable` says nothing either way about the chart.
+
+The sweep examines every saved chart regardless of size, so it reports
+charts below the production minimum. It neither applies nor changes
+`MIN_CHART_POINTS`: saves still drop any chart with fewer than six points
+(`dropThinCharts` in `src/output.ts`), and the historical tier B rule
+(three or more values, each with three or more significant digits) is
+unchanged.
+
 ## Dependencies
 
 - **poppler** (`pdftoppm`, `pdfinfo`, plus `pdftotext`, `pdfimages` and
