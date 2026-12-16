@@ -294,32 +294,208 @@ function scatterRows(page: PageText, rows: number[], layout: HeaderLayout): Scat
   });
 }
 
-function scatterBlocks(
-  page: PageText,
-  caption: number,
-  region: Set<number>,
-  xLabel: string,
-  yLabel: string,
-): { layout: HeaderLayout; rows: ScatterRow[] }[] {
-  const lines = [...region].filter(line => line !== caption).sort((a, b) => a - b);
-  const headers = lines.flatMap(line => {
-    const layout = headerLayout(page.lines[line], xLabel, yLabel);
-    return layout ? [{ line, layout }] : [];
-  });
-  return headers.map((header, index) => {
-    const next = headers[index + 1]?.line ?? Infinity;
-    const rows = lines.filter(line => line > header.line && line < next);
-    return { layout: header.layout, rows: scatterRows(page, rows, header.layout) };
-  }).filter(block => block.rows.length > 0);
+interface TableSegment {
+  page: PageText;
+  caption: number;
+  region: Set<number>;
 }
 
-// Each point must sit in one data row of the cited table, x in the x-axis column and y in the y-axis column.
+interface ScatterBlock {
+  header: number;
+  rows: ScatterRow[];
+  // Reads the rows under a repeated header on a continuation page; undefined when the header is not the same layout.
+  read: (page: PageText, header: number, lines: number[]) => ScatterRow[] | undefined;
+  compatible: (rows: ScatterRow[]) => boolean;
+  // Rows witness one point occurrence each; generic single-page tables keep their original reuse rule.
+  distinct: boolean;
+}
+
+type ScatterReader = Omit<ScatterBlock, 'header' | 'rows'>;
+
+function gapReader(chart: ChartInput, page: PageText, caption: number, header: number, xLabel: string, yLabel: string)
+  : ScatterReader | undefined {
+  const layout = headerLayout(page.lines[header], xLabel, yLabel);
+  if (!layout) return undefined;
+  const axisText = (l: HeaderLayout): string =>
+    [l.columns[l.x].text, l.columns[l.y].text].map(text => text.replace(/\s+/g, ' ')).join('\n');
+  const tableUnit = captionUnit(page.lines[caption]);
+  const columnUnit = (cell: HeaderCell, tokens: NumberToken[]): string | undefined =>
+    bracketedUnit(cell.text) ?? (tokens.every(token => token.percent) ? '%' : tableUnit);
+  return {
+    read: (next, line, lines) => {
+      const repeated = headerLayout(next.lines[line], xLabel, yLabel);
+      return repeated && axisText(repeated) === axisText(layout) ? scatterRows(next, lines, repeated) : undefined;
+    },
+    compatible: rows =>
+      unitsCompatible(chart.x.unit ?? bracketedUnit(xLabel), columnUnit(layout.columns[layout.x], rows.map(row => row.x)))
+      && unitsCompatible(chart.y?.unit ?? bracketedUnit(yLabel), columnUnit(layout.columns[layout.y], rows.map(row => row.y))),
+    distinct: false,
+  };
+}
+
+// One narrowly identified supplementary layout abbreviates its headline score as S and its coverage as Cov.
+const ASSESSMENT_HEADER = ['Repository', 'Stars', 'S', 'Bounds', 'Cov.', 'Low', 'Commit'];
+const DECIMAL = '\\d+(?:\\.\\d+)?';
+const ASSESSMENT_CELL = {
+  repository: /^[\p{L}\p{N}][\p{L}\p{N}._/-]*$/u,
+  stars: /^(?:\d{1,3}(?:,\d{3})+|\d+)$/,
+  score: new RegExp(`^${DECIMAL}$`),
+  bounds: new RegExp(`^(?:\\[${DECIMAL},${DECIMAL}\\]|${DECIMAL}–${DECIMAL})$`),
+  coverage: new RegExp(`^${DECIMAL}%?$`),
+  low: new RegExp(`^(?:yes|no|${DECIMAL})$`, 'i'),
+  commit: /^[0-9a-f]{4,40}$/i,
+};
+const SCORE_SCALE = 100;
+const SCALE_BOUND = '(\\d+|one hundred|a hundred|hundred|ten)';
+const SCALE_PHRASE = new RegExp(`\\b(?:0|zero)\\s*(?:to|–|-)\\s*${SCALE_BOUND}\\b|\\bout\\s+of\\s+${SCALE_BOUND}\\b`, 'gi');
+const SCALE_WORDS: Record<string, number> = { ten: 10, hundred: 100, 'a hundred': 100, 'one hundred': 100 };
+
+type AssessmentRole = 'score' | 'coverage';
+
+function contentWords(text: string): Set<string> {
+  return new Set(text.toLowerCase().match(/\p{L}{4,}/gu) ?? []);
+}
+
+// The table note can define coverage as a percentage of something an axis description names.
+function definesCoverage(note: string, label: string): boolean {
+  const definition = note.match(/\bcoverage\s+is\s+the\s+(?:percentage|share|proportion)\b([^.]*)/i)?.[1];
+  if (definition === undefined) return false;
+  const described = contentWords(label);
+  return [...contentWords(definition)].some(word => described.has(word));
+}
+
+function assessmentRole(label: string, note: string): AssessmentRole | undefined {
+  const score = /\bscores?\b/i.test(label);
+  const coverage = /\bcoverage\b/i.test(label) || definesCoverage(note, label);
+  return score === coverage ? undefined : score ? 'score' : 'coverage';
+}
+
+function scaleBounds(text: string): number[] {
+  return [...text.matchAll(SCALE_PHRASE)].map(match => {
+    const bound = (match[1] ?? match[2]).toLowerCase();
+    return SCALE_WORDS[bound] ?? Number(bound);
+  });
+}
+
+// A score axis states its 0 to 100 scale; any note on scores agrees, and only "points" may remain as a unit.
+function scoreUnitCompatible(unit: string | undefined, label: string, note: string): boolean {
+  const stated = [...scaleBounds(unit ?? ''), ...scaleBounds(label)];
+  const noted = note.split(/(?<=\.)\s+/).filter(sentence => /\bscores?\b/i.test(sentence)).flatMap(scaleBounds);
+  const residue = (unit ?? bracketedUnit(label) ?? '').replace(SCALE_PHRASE, ' ').replace(/[()[\]]/g, ' ')
+    .replace(/\b(?:points?|pts)\b/gi, ' ').trim();
+  return stated.length > 0 && [...stated, ...noted].every(bound => bound === SCORE_SCALE) && residue === '';
+}
+
+function coverageUnitCompatible(unit: string | undefined, label: string, note: string, tokens: NumberToken[]): boolean {
+  const percent = tokens.every(token => token.percent) || /\bcoverage\b[^.]*\bpercent(?:age)?\b/i.test(note);
+  return normaliseUnit(unit ?? bracketedUnit(label)) === '%' && percent;
+}
+
+function wordCells(line: string): HeaderCell[] {
+  return [...line.matchAll(/\S+/g)].map(match => ({
+    text: match[0],
+    start: match.index ?? 0,
+    end: (match.index ?? 0) + match[0].length,
+  }));
+}
+
+function assessmentHeader(line: string): { trailing: boolean } | undefined {
+  const words = line.trim().split(/\s+/);
+  return ASSESSMENT_HEADER.every((word, index) => words[index] === word)
+    ? { trailing: words.length > ASSESSMENT_HEADER.length } : undefined;
+}
+
+// Rows split on any spacing; Low is optional, and columns after Commit must hold something when the header has them.
+function assessmentCells(line: string, trailing: boolean): Record<AssessmentRole, HeaderCell> | undefined {
+  const cells = wordCells(line);
+  const [repository, stars, score, bounds, coverage] = cells;
+  if (cells.length < 6 || !ASSESSMENT_CELL.repository.test(repository.text) || !ASSESSMENT_CELL.stars.test(stars.text)
+    || !ASSESSMENT_CELL.score.test(score.text) || !ASSESSMENT_CELL.bounds.test(bounds.text)
+    || !ASSESSMENT_CELL.coverage.test(coverage.text)) return undefined;
+  const commit = [6, 5].find(index => (index === 5 || ASSESSMENT_CELL.low.test(cells[5].text))
+    && ASSESSMENT_CELL.commit.test(cells[index]?.text ?? '')
+    && (trailing ? cells.length > index + 1 : cells.length === index + 1));
+  return commit === undefined ? undefined : { score, coverage };
+}
+
+function assessmentReader(chart: ChartInput, page: PageText, caption: number, header: number, xLabel: string, yLabel: string)
+  : ScatterReader | undefined {
+  const layout = assessmentHeader(page.lines[header]);
+  if (!layout) return undefined;
+  const note = page.lines.slice(caption, header).join(' ');
+  const xRole = assessmentRole(xLabel, note);
+  const yRole = assessmentRole(yLabel, note);
+  if (!xRole || !yRole || xRole === yRole) return undefined;
+  const compatible = (role: AssessmentRole, unit: string | undefined, label: string, tokens: NumberToken[]): boolean =>
+    role === 'coverage' ? coverageUnitCompatible(unit, label, note, tokens)
+      : scoreUnitCompatible(unit, label, note) && tokens.every(token => token.value >= 0 && token.value <= SCORE_SCALE);
+  const read = (source: PageText, lines: number[]): ScatterRow[] => lines.flatMap(line => {
+    const cells = assessmentCells(source.lines[line], layout.trailing);
+    const x = cells && cellNumber(source, line, cells[xRole]);
+    const y = cells && cellNumber(source, line, cells[yRole]);
+    return x && y ? [{ x, y }] : [];
+  });
+  return {
+    read: (next, line, lines) => assessmentHeader(next.lines[line])?.trailing === layout.trailing ? read(next, lines) : undefined,
+    compatible: rows => compatible(xRole, chart.x.unit, xLabel, rows.map(row => row.x))
+      && compatible(yRole, chart.y?.unit, yLabel, rows.map(row => row.y)),
+    distinct: true,
+  };
+}
+
+function scatterBlocks(chart: ChartInput, { page, caption, region }: TableSegment, xLabel: string, yLabel: string)
+  : ScatterBlock[] {
+  const lines = [...region].filter(line => line !== caption).sort((a, b) => a - b);
+  const headers = lines.flatMap(line => {
+    const reader = gapReader(chart, page, caption, line, xLabel, yLabel)
+      ?? assessmentReader(chart, page, caption, line, xLabel, yLabel);
+    return reader ? [{ line, reader }] : [];
+  });
+  return headers.flatMap(({ line, reader }, index) => {
+    const next = headers[index + 1]?.line ?? Infinity;
+    const rows = reader.read(page, line, lines.filter(row => row > line && row < next)) ?? [];
+    return rows.length > 0 ? [{ header: line, rows, ...reader }] : [];
+  });
+}
+
+function spacedWords(line: string): string {
+  return line.trim().split(/\s+/).join(' ');
+}
+
+// A continuation opens with the cited table's header, repeated column for column, and extends its last block.
+function joinContinuation(blocks: ScatterBlock[], start: TableSegment, next: TableSegment): ScatterBlock[] | undefined {
+  const lines = [...next.region].filter(line => line > next.caption).sort((a, b) => a - b);
+  const header = lines.find(line => next.page.lines[line].trim() !== '');
+  const last = blocks.reduce<ScatterBlock | undefined>((found, block) => found && found.header > block.header ? found : block, undefined);
+  if (header === undefined || !last || spacedWords(next.page.lines[header]) !== spacedWords(start.page.lines[last.header])) {
+    return undefined;
+  }
+  const rows = last.read(next.page, header, lines.filter(line => line > header));
+  return rows && blocks.map(block => block === last ? { ...block, rows: [...block.rows, ...rows] } : block);
+}
+
+// Each point needs a row of its own: one printed pair witnesses one occurrence.
+function assignRows(points: { x: number; y: number }[], rows: ScatterRow[], pairs: (point: { x: number; y: number }, row: ScatterRow) => boolean)
+  : Set<number> {
+  const candidates = points.map(point => rows.flatMap((row, index) => pairs(point, row) ? [index] : []));
+  const owner: (number | undefined)[] = rows.map(() => undefined);
+  const claim = (point: number, seen: Set<number>): boolean => candidates[point].some(row => {
+    if (seen.has(row)) return false;
+    seen.add(row);
+    const held = owner[row];
+    if (held !== undefined && !claim(held, seen)) return false;
+    owner[row] = point;
+    return true;
+  });
+  return new Set(points.flatMap((_, index) => claim(index, new Set()) ? [index] : []));
+}
+
+// Each point must sit in its own data row of the cited table, x in the x-axis column and y in the y-axis column.
 function scatterVerdict(
   chart: ChartInput,
   points: { x: number; y: number }[],
-  page: PageText,
-  caption: number,
-  region: Set<number>,
+  start: TableSegment,
+  continuation: TableSegment | undefined,
   matchY: (value: number, token: NumberToken) => boolean,
 ): SeriesMatch {
   const coordinates = points.flatMap(point => [point.x, point.y]);
@@ -328,28 +504,31 @@ function scatterVerdict(
   const yLabel = chart.y?.label;
   if (!xLabel?.trim() || !yLabel?.trim()) return fail('Table scatter needs axis labels naming its table columns');
 
-  const found = scatterBlocks(page, caption, region, xLabel, yLabel);
+  let found = scatterBlocks(chart, start, xLabel, yLabel);
   if (found.length === 0) return fail('Table scatter axes do not name distinct columns in one table header');
+  if (continuation) {
+    const joined = joinContinuation(found, start, continuation);
+    if (!joined) return fail('Continued table does not repeat the cited table header');
+    found = joined;
+  }
 
   const xPercent = [chart.x.unit, xLabel].some(text => text?.includes('%'));
   const matchX = (value: number, token: NumberToken): boolean =>
     valueMatchesToken(value, token, { percentAxis: xPercent });
-  const tableUnit = captionUnit(page.lines[caption]);
-  const columnUnit = (cell: HeaderCell, tokens: NumberToken[]): string | undefined =>
-    bracketedUnit(cell.text) ?? (tokens.every(token => token.percent) ? '%' : tableUnit);
-  const blocks = found.filter(({ layout, rows }) =>
-    unitsCompatible(chart.x.unit ?? bracketedUnit(xLabel), columnUnit(layout.columns[layout.x], rows.map(row => row.x)))
-    && unitsCompatible(chart.y?.unit ?? bracketedUnit(yLabel), columnUnit(layout.columns[layout.y], rows.map(row => row.y))));
+  const blocks = found.filter(block => block.compatible(block.rows));
   if (blocks.length === 0) return fail('Table scatter units are incompatible with the cited table columns');
 
   const rows = blocks.flatMap(block => block.rows);
+  const pairs = (point: { x: number; y: number }, row: ScatterRow): boolean => matchX(point.x, row.x) && matchY(point.y, row.y);
+  const assigned = continuation || blocks.some(block => block.distinct) ? assignRows(points, rows, pairs)
+    : new Set(points.flatMap((point, index) => rows.some(row => pairs(point, row)) ? [index] : []));
   const unmatched: number[] = [];
-  for (const point of points) {
+  for (const [index, point] of points.entries()) {
+    if (assigned.has(index)) continue;
     if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) {
       unmatched.push(point.x, point.y);
       continue;
     }
-    if (rows.some(row => matchX(point.x, row.x) && matchY(point.y, row.y))) continue;
     const xFound = rows.some(row => matchX(point.x, row.x));
     const yFound = rows.some(row => matchY(point.y, row.y));
     if (!xFound) unmatched.push(point.x);
@@ -358,6 +537,27 @@ function scatterVerdict(
   }
   return unmatched.length === 0 ? { pass: true, tier: 'A', unmatched: [] }
     : fail('Table scatter points do not pair x and y values in one row of the cited table', unmatched);
+}
+
+function continuedCaption(id: string): RegExp {
+  return new RegExp(`^\\s*Table\\s+${escapeRegExp(id)}\\s*[:.]?\\s*\\(continued\\)`, 'i');
+}
+
+// A supplementary table runs onto the next page only under a "(continued)" caption with its full identifier.
+function continuationSegment(
+  chart: ChartInput,
+  id: string,
+  start: TableSegment,
+  pageText: (page: number) => PageText | null,
+): TableSegment | undefined {
+  const boundary = /^\s*(?:Table|Figure|Fig\.)\s+\S+/i;
+  if (!/^S\d+$/i.test(id) || Math.min(...start.region) !== start.caption
+    || start.page.lines.some((line, index) => index > start.caption && boundary.test(line))) return undefined;
+  const page = pageText(start.page.page + 1);
+  if (!page || page.page !== start.page.page + 1) return undefined;
+  const caption = page.lines.findIndex(line => boundary.test(line));
+  if (caption < 0 || !continuedCaption(id).test(page.lines[caption])) return undefined;
+  return { page, caption, region: new Set(scanRegion(page, caption, eligibleTokens(chart, page), 1).lines) };
 }
 
 function normaliseText(text: string): string {
@@ -401,7 +601,11 @@ export function matchSeries(
         verdict = fail(`Table ${tableId ?? ref} not found`);
       } else if (scatter) {
         foundTable = true;
-        verdict = scatterVerdict(chart, scatter, page, caption, scatterRegion(page, caption, tokens), matches);
+        const start = { page, caption, region: scatterRegion(page, caption, tokens) };
+        verdict = scatterVerdict(chart, scatter, start, undefined, matches);
+        const continuation = !verdict.pass && page.page === cited && tableId !== undefined
+          ? continuationSegment(chart, tableId, start, pageText) : undefined;
+        if (continuation) verdict = scatterVerdict(chart, scatter, start, continuation, matches);
       } else {
         foundTable = true;
         const region = tableRegion(page, caption, tokens);
