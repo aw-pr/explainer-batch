@@ -70,6 +70,7 @@ export interface OpenAIBatchResultItem {
   customId: string;
   type: 'succeeded' | 'errored';
   text?: string;
+  /** Present on every returned body, including an errored incomplete one; absent when nothing returned. */
   inputTokens?: number | null;
   outputTokens?: number | null;
   error?: string;
@@ -580,10 +581,13 @@ export class OpenAIProvider {
         try {
           assertOpenAIResponseComplete(body);
         } catch (error) {
+          // An incomplete body was still billed, so its reported counts travel with the failure.
           yield {
             customId: row.custom_id,
             type: 'errored',
             error: error instanceof Error ? error.message : String(error),
+            inputTokens: reportedCount(body.usage?.input_tokens),
+            outputTokens: reportedCount(body.usage?.output_tokens),
           };
           continue;
         }

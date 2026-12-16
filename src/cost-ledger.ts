@@ -10,6 +10,8 @@ export type CostWarningCode =
   | 'UNKNOWN_USAGE'
   | 'PRICE_REVIEW_DUE';
 export type TokenCategory = 'in' | 'out' | 'cacheRead' | 'cacheWrite5m' | 'cacheWrite1h';
+/** Ledger stages: the contract stages plus the OpenAI extraction lane, which only the legacy runtime records. */
+export type LedgerStage = Stage | 'lane';
 
 export interface CostWarning {
   code: CostWarningCode;
@@ -24,7 +26,7 @@ export interface CostWarning {
 export interface CallInput {
   callId: string;
   attemptId: string;
-  stage: Stage;
+  stage: LedgerStage;
   provider: ProviderId;
   route: Route;
   model: string;
@@ -35,7 +37,7 @@ export interface CallInput {
 export interface LedgerEntry {
   call_id: string;
   attempt_id: string;
-  stage: Stage;
+  stage: LedgerStage;
   provider: ProviderId;
   route: Route;
   model: string;
@@ -191,7 +193,8 @@ function sumOrNull(values: Array<number | null>): number | null {
   return total;
 }
 
-export function summariseLedger(entries: LedgerEntry[]): CostSummary {
+/** One entry per call id; a repeated id must repeat identical content. */
+export function uniqueLedgerEntries(entries: readonly LedgerEntry[]): LedgerEntry[] {
   const seen = new Map<string, string>();
   const unique: LedgerEntry[] = [];
   for (const e of entries) {
@@ -204,6 +207,11 @@ export function summariseLedger(entries: LedgerEntry[]): CostSummary {
       throw new LlmContractError('RESULT_CONFLICT', `Ledger call ${e.call_id} repeats with different content.`);
     }
   }
+  return unique;
+}
+
+export function summariseLedger(entries: LedgerEntry[]): CostSummary {
+  const unique = uniqueLedgerEntries(entries);
 
   let status: PricingStatus = 'priced';
   const unpricedCallIds: string[] = [];

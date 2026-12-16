@@ -49,6 +49,7 @@ export interface RecreateDirective {
 /**
  * Token sums count only reported tokens. Explainer rows that carry a ledger
  * omit the money fields; rows written before the ledger, and lane rows, keep them.
+ * Lane money is reported from the lane row's ledger, not from these fields.
  */
 export interface TokenUsage {
   input_tokens: number;
@@ -83,8 +84,13 @@ export interface RequestState {
   result: 'pending' | 'succeeded' | 'errored';
   error: string | null;
   usage?: TokenUsage;
-  /** One priced entry per returned synthesis or repair call; absent on rows saved before it was recorded. */
+  /**
+   * One priced entry per returned call: synthesis and repair on an explainer row,
+   * the extraction call on a lane row. Absent on rows saved before it was recorded.
+   */
   ledger?: LedgerEntry[];
+  /** One priced entry per returned lead-figure vision call, whether or not a figure survived. */
+  vision_ledger?: LedgerEntry[];
   focusHint?: string;
   imageOverride?: {
     source_figure?: string;

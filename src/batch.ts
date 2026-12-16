@@ -9,10 +9,12 @@ import {
 import { buildSystemPrompt, buildUserInstruction } from './prompt';
 import { saveRawOutput, OUTPUT_DIR, locateLeadFigure } from './output';
 import { finalizeResult, type FinalizeContext } from './finalize';
-import type { NormalizedResult, TokenUsage } from './llm-contract';
+import type { NormalizedResult, Route, TokenUsage } from './llm-contract';
 import { exportHtmlForJsonFiles } from './html-export';
 import { calcCost, formatUsd } from './pricing';
 import { costCall, summariseLedger, type LedgerEntry } from './cost-ledger';
+import { auxiliaryCostLines } from './auxiliary-costs';
+import { observeVisionCalls, type ReturnedVisionCall } from './vision';
 import { loadModelRegistry } from './model-registry';
 import { getModelConfig, OPENAI_LANES, laneCustomId, parseLaneCustomId, type OpenAILane } from './model-config';
 import type { InputItem } from './preprocess';
@@ -248,6 +250,10 @@ function provenanceFields(item: InputItem, expectedDate: string): Pick<RequestSt
 type CompletionMode = 'batch-api' | 'api_key' | 'claude_cli' | 'codex_cli';
 type CompletionReceipt = NormalizedResult & { provider: ProviderName; finishReason: 'stop' };
 
+function completionRoute(mode: CompletionMode): Route {
+  return mode === 'batch-api' ? 'batch-api' : mode === 'api_key' ? 'sync-api' : 'subscription-cli';
+}
+
 function reportedUsage(response: ProviderMessageResponse): TokenUsage {
   const known = [response.inputTokens, response.outputTokens].filter(count => count !== null).length;
   return {
@@ -267,7 +273,7 @@ export function buildResultReceipt(
 ): CompletionReceipt {
   return {
     provider,
-    route: mode === 'batch-api' ? 'batch-api' : mode === 'api_key' ? 'sync-api' : 'subscription-cli',
+    route: completionRoute(mode),
     stage: 'synthesis', model, customId, attemptId: `${batchId}:${customId}`,
     finishReason: 'stop', text: response.text, usage: reportedUsage(response),
   };
@@ -302,6 +308,7 @@ async function saveThroughSeam(
   repair: (instruction: string, payload: string) => Promise<ProviderMessageResponse>,
 ): Promise<string | null> {
   const checkpoints = new Map<string, unknown>();
+  const visionCalls: ReturnedVisionCall[] = [];
   const citation = req.detectedCitation;
   const source = requestToInputItem(receipt.customId, req).source;
   const context: FinalizeContext = {
@@ -318,9 +325,9 @@ async function saveThroughSeam(
     },
     checkpoints: { get: key => checkpoints.get(key), put: (key, value) => { checkpoints.set(key, value); } },
     figurePin: req.imageOverride?.source_figure,
-    figure: wire => locateLeadFigure(wire, receipt.customId, {
+    figure: wire => observeVisionCalls(call => { visionCalls.push(call); }, () => locateLeadFigure(wire, receipt.customId, {
       source, imageOverride: req.imageOverride, figureCandidates: req.figureCandidates,
-    }),
+    })),
     repair: async (instruction, payload) => {
       const response = await repair(instruction, payload);
       return {
@@ -329,7 +336,12 @@ async function saveThroughSeam(
       };
     },
   };
-  const outcome = await finalizeResult(receipt.customId, receipt, context);
+  let outcome: Awaited<ReturnType<typeof finalizeResult>>;
+  try {
+    outcome = await finalizeResult(receipt.customId, receipt, context);
+  } finally {
+    appendVisionLedger(req, priceVisionCalls(receipt.attemptId, visionCalls));
+  }
   applyLedger(req, priceReceipts(outcome.receipts));
 
   if (outcome.status === 'errored') {
@@ -360,6 +372,48 @@ function priceReceipts(receipts: readonly NormalizedResult[]): LedgerEntry[] {
     attemptId: receipt.attemptId, stage: receipt.stage, provider: receipt.provider,
     route: receipt.route, model: receipt.model, usage: receipt.usage, at,
   }));
+}
+
+// Each returned call is a new paid call, so ids are unique per call and a
+// re-collected request appends its fresh vision calls rather than replacing them.
+function priceVisionCalls(attemptId: string, calls: readonly ReturnedVisionCall[]): LedgerEntry[] {
+  if (calls.length === 0) return [];
+  const registry = loadModelRegistry();
+  return calls.map(call => costCall(registry, {
+    callId: `${attemptId}:vision:${crypto.randomUUID()}`,
+    attemptId, stage: 'vision', provider: call.provider,
+    route: call.route === 'api' ? 'sync-api' : 'subscription-cli',
+    model: call.model, usage: reportedUsage(call.response), at: new Date(),
+  }));
+}
+
+function appendVisionLedger(req: RequestState, entries: LedgerEntry[]): void {
+  if (entries.length === 0) return;
+  req.vision_ledger = [...(req.vision_ledger ?? []), ...entries];
+}
+
+// One returned extraction call per lane row; the id is stable per batch, so
+// replaying a batch's results replaces the receipt instead of adding one.
+function recordLaneCall(
+  req: RequestState,
+  batchId: string,
+  laneId: string,
+  mode: CompletionMode,
+  model: string,
+  response: ProviderMessageResponse,
+): void {
+  const attemptId = `${batchId}:${laneId}`;
+  const entry = costCall(loadModelRegistry(), {
+    callId: `${attemptId}:lane`, attemptId, stage: 'lane', provider: 'openai',
+    route: completionRoute(mode), model, usage: reportedUsage(response), at: new Date(),
+  });
+  req.ledger = [entry];
+  applyLaneUsage(req, model, response.inputTokens ?? 0, response.outputTokens ?? 0, mode === 'batch-api');
+}
+
+function returnedBatchResponse(entry: { type: string; text?: string; inputTokens?: number | null; outputTokens?: number | null }): ProviderMessageResponse | null {
+  if (entry.type !== 'succeeded' && entry.inputTokens === undefined && entry.outputTokens === undefined) return null;
+  return { text: entry.text ?? '', inputTokens: entry.inputTokens ?? null, outputTokens: entry.outputTokens ?? null };
 }
 
 // Replaces rather than appends: a re-collected request reprices the same call ids.
@@ -689,6 +743,10 @@ async function collectOpenAI(batchState: BatchState): Promise<void> {
     const req = freshBatch.requests[entry.customId];
     if (!req) continue;
 
+    const laneModel = freshBatch.lane_model ?? freshBatch.model ?? modelConfig.laneModel;
+    const returned = req.type === 'lane' ? returnedBatchResponse(entry) : null;
+    if (returned) recordLaneCall(req, batchState.id, entry.customId, 'batch-api', laneModel, returned);
+
     if (entry.type === 'errored') {
       req.result = 'errored';
       req.error = entry.error ?? 'Unknown error';
@@ -697,13 +755,7 @@ async function collectOpenAI(batchState: BatchState): Promise<void> {
     }
 
     req.result = 'succeeded';
-    applyLaneUsage(
-      req,
-      freshBatch.lane_model ?? freshBatch.model ?? modelConfig.laneModel,
-      entry.inputTokens ?? 0,
-      entry.outputTokens ?? 0,
-      true,
-    );
+    if (!returned) applyLaneUsage(req, laneModel, entry.inputTokens ?? 0, entry.outputTokens ?? 0, true);
 
     const parsed = parseLaneCustomId(entry.customId);
     if (parsed) {
@@ -832,8 +884,11 @@ async function collectOpenAILocal(batchState: BatchState): Promise<void> {
           if (!laneReq) continue;
 
           try {
+            const laneModel = freshBatch.lane_model ?? modelConfig.laneModel;
+            // createMessage routes on the auth present now, not on the mode the batch was submitted under.
+            const laneMode = client.authMode() === 'api_key' ? 'api_key' : 'codex_cli';
             const laneResp = await client.createMessage(
-              freshBatch.lane_model ?? modelConfig.laneModel,
+              laneModel,
               modelConfig.laneMaxTokens,
               laneInstruction(lane),
               [{
@@ -845,13 +900,7 @@ async function collectOpenAILocal(batchState: BatchState): Promise<void> {
 
             laneReq.result = 'succeeded';
             laneReq.error = null;
-            applyLaneUsage(
-              laneReq,
-              freshBatch.lane_model ?? modelConfig.laneModel,
-              laneResp.inputTokens ?? 0,
-              laneResp.outputTokens ?? 0,
-              false,
-            );
+            recordLaneCall(laneReq, batchState.id, laneId, laneMode, laneModel, laneResp);
             laneMap[lane] = laneResp.text;
           } catch (error) {
             laneReq.result = 'errored';
@@ -1056,13 +1105,7 @@ async function runOpenAISync(batchId: string, items: InputItem[]): Promise<void>
 
             laneReq.result = 'succeeded';
             laneReq.error = null;
-            applyLaneUsage(
-              laneReq,
-              freshBatch.lane_model ?? modelConfig.laneModel,
-              laneResp.inputTokens ?? 0,
-              laneResp.outputTokens ?? 0,
-              false,
-            );
+            recordLaneCall(laneReq, batchId, laneId, mode, freshBatch.lane_model ?? modelConfig.laneModel, laneResp);
             laneMap[lane] = laneResp.text;
           } catch (error) {
             laneReq.result = 'errored';
@@ -1305,6 +1348,11 @@ export async function pollAndRetrieve(provider: ProviderName, batchId?: string):
   if (doneBatch) printBatchCostSummary(doneBatch);
   removeJobFile(batchState.id);
   console.log('  Done.');
+}
+
+/** Prints stored vision and lane receipt totals for the matching batches; never writes state. */
+export function printAuxiliaryCosts(providerFilter?: ProviderName): void {
+  for (const line of auxiliaryCostLines(readState().batches, providerFilter)) console.log(line);
 }
 
 export function printStatus(providerFilter?: ProviderName): void {

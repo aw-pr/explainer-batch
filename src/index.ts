@@ -1,6 +1,6 @@
 import { loadDotEnv, loadedDotEnvSources } from './env';
 import { preprocessInputs } from './preprocess';
-import { submitBatch, pollAndRetrieve, printStatus, runSync } from './batch';
+import { submitBatch, pollAndRetrieve, printStatus, printAuxiliaryCosts, runSync } from './batch';
 import { getProviderFromArgs, isProviderName, parseOpenAIAuthMode, type ProviderName } from './providers';
 import { resolveFigureDataModel, resolveVisionModel, resolveVisionVerifyModel } from './model-config';
 import { resolveVisionProvider, visionAuthAvailable } from './vision';
@@ -134,7 +134,9 @@ async function main(): Promise<void> {
   const parsed = parseCommandArgs(command);
 
   if (command === 'status') {
-    printStatus(parsed.providerExplicit ? parsed.provider : undefined);
+    const providerFilter = parsed.providerExplicit ? parsed.provider : undefined;
+    printStatus(providerFilter);
+    printAuxiliaryCosts(providerFilter);
     return;
   }
 

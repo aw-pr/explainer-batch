@@ -2,6 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { spawnSync } from 'child_process';
+import { AsyncLocalStorage } from 'async_hooks';
 import type Anthropic from '@anthropic-ai/sdk';
 import {
   ClaudeProvider,
@@ -29,6 +30,33 @@ export interface VisionResult extends ProviderMessageResponse {
   /** Which billing route actually serviced the call. */
   route: 'subscription' | 'api';
   provider: ProviderName;
+}
+
+/** One vision call that returned, as seen before any caller parses its text. */
+export interface ReturnedVisionCall {
+  provider: ProviderName;
+  route: VisionResult['route'];
+  model: string;
+  response: ProviderMessageResponse;
+}
+
+const visionObserver = new AsyncLocalStorage<(call: ReturnedVisionCall) => void>();
+
+/**
+ * Runs `work` with `observer` told about every vision call that returns inside
+ * it, including calls whose text the caller later rejects. Calls that throw
+ * before returning are not reported.
+ */
+export function observeVisionCalls<T>(observer: (call: ReturnedVisionCall) => void, work: () => Promise<T>): Promise<T> {
+  return visionObserver.run(observer, work);
+}
+
+function returned(model: string, result: VisionResult): VisionResult {
+  visionObserver.getStore()?.({
+    provider: result.provider, route: result.route, model,
+    response: { text: result.text, inputTokens: result.inputTokens, outputTokens: result.outputTokens },
+  });
+  return result;
 }
 
 function mediaTypeFor(imagePath: string): 'image/png' | 'image/jpeg' {
@@ -202,11 +230,11 @@ export async function runVision(opts: VisionCallOptions): Promise<VisionResult> 
       if (decided === 'subscription') {
         const provider = new ClaudeProvider();
         const res = await provider.createMessageViaCli(opts.model, opts.system, content);
-        return { ...res, route: 'subscription', provider: 'claude' };
+        return returned(opts.model, { ...res, route: 'subscription', provider: 'claude' });
       }
       const provider = new ClaudeProvider(process.env.ANTHROPIC_API_KEY);
       const res = await provider.createMessageWithContent(opts.model, opts.maxTokens, opts.system, content);
-      return { ...res, route: 'api', provider: 'claude' };
+      return returned(opts.model, { ...res, route: 'api', provider: 'claude' });
     }
 
     const decided = policy ? 'subscription' : openaiRoute(route);
@@ -214,11 +242,11 @@ export async function runVision(opts: VisionCallOptions): Promise<VisionResult> 
     if (decided === 'subscription') {
       const flat = `${opts.system}\n\n${opts.prompt}${labelManifest(capped)}`;
       const res = await provider.createVisionViaCodex(opts.model, flat, capped.map(img => img.path));
-      return { ...res, route: 'subscription', provider: 'openai' };
+      return returned(opts.model, { ...res, route: 'subscription', provider: 'openai' });
     }
     const input = buildOpenAIInput(opts.prompt, capped);
     const res = await provider.createMessage(opts.model, opts.maxTokens, opts.system, input);
-    return { ...res, route: 'api', provider: 'openai' };
+    return returned(opts.model, { ...res, route: 'api', provider: 'openai' });
   } finally {
     cleanupTmp(capDir);
   }
