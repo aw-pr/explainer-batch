@@ -1,0 +1,86 @@
+# Stage card 81-printed-table-pairs: Recognise evidence in printed table layouts
+
+## Metadata
+
+- **Authored:** 2026-12-16
+- **Orchestrator:** GPT-6.3 Astra <gpt-6-3-astra@local>
+- **Worker:** Claude Opus 5.5 <claude-opus-5-5@local>
+- **Verifier:** GPT-6.1 Sol <gpt-6-1-sol@local>
+- **Base branch:** dev
+- **Depends on:** 66-chart-audit, 76-scatter-continuation
+- **Run branch:** autometta/81-printed-table-pairs
+- **Worker effort:** high
+- **Verifier effort:** high
+- **Verifier panel:** false
+- **Dispatch:** serial
+- **Worktree dependencies:** local-copy
+- **Recovery attempts:** 10
+- **Recovery attempt:** 1
+- **Amendment authority:** park
+- **Pairing rationale:** Opus handles multi-column extraction and caption context. Sol 6.1 independently checks false matches and audit scope.
+- **Open decisions:** none
+
+## Surfacing concern
+
+The real-paper rehearsal rejected correct point pairs and signed changes. A wrapped name and a percentage threshold in a long caption differ from earlier fixtures. A cross-reference to another table can look like a new caption. Weak matching by any word or any nearby number risks accepting incorrect data.
+
+## Objective
+
+Give trustworthy report-only verdicts for the two additional extraction layouts without changing the charts or paper text.
+
+## Inputs (read these in your own context)
+
+- `src/chart-gate.ts`, `src/page-text.ts`, `contract/chart-gate/match.ts`, `contract/chart-gate/numbers.ts`
+- `tests/contract/81-printed-table-pairs.test.ts`, `tests/contract/76-scatter-continuation.test.ts`
+
+## Deliverables
+
+1. Extend the existing chart matcher, with focused helpers under contract/chart-gate if needed. Treat a coverage threshold explicitly expressed in percent as unit evidence for Cov. in the defined assessment layout. Recognise a share of applicable capabilities assessed or applicable capabilities assessed on a percentage axis there. Retain the score scale, column and row checks, handle line wraps, blank lines and continued headers. Never use coverage words in another metric as evidence.
+2. In monthly warning change tables recognise a caption line referring to another table for definitions without swallowing a real next caption. Match the signed Change column against the full category, allowing case and the final plural in Logic errors. A shared word, another column, different units or adjacent prose cannot support a value. Preserve existing precision rules. Focused offline unit tests are permitted.
+
+## Constraints
+
+No network, live data, providers, system changes, website edits or browser. Keep frozen tests, generation thresholds, chart schema and displayed numbers unchanged. No special cases keyed to a named paper, table number, page, repository or hardcoded result.
+
+## Checks
+
+- red: TS_NODE_TRANSPILE_ONLY=1 node --require ts-node/register --test tests/contract/81-printed-table-pairs.test.ts
+- green: npm run typecheck
+- green: npm run contract:check
+- green: npm test
+
+## Acceptance criteria
+
+The worker and independent Sol verifier run all four checks offline. Require exit 0 with no skips, plus the following exhaustive assertions and diff inspection. Record unrelated issues separately.
+
+1. Check 1 gives tier A on the cited page for both distinct scatter axis descriptions and the two bar layouts. Verify empty unmatched arrays, no rejection hits and exactly one series.
+2. All one-change controls in Check 1 yield mismatch. Require both coordinates from the same printed row and reject another table, absent continuation, unsupported units, wrong labels, swapped values and opposite signs. Do not allow tier B for these refusals.
+3. Independently replay `TS_NODE_TRANSPILE_ONLY=1 node --require ts-node/register --test --test-concurrency=1 tests/contract/29-*.test.ts tests/contract/64-*.test.ts tests/contract/65-*.test.ts tests/contract/66-*.test.ts tests/contract/69-*.test.ts tests/contract/76-*.test.ts`. Require all passing without skips. Review git status, git diff HEAD and new files for the scoped changes and absence of hardcoded answers. Missing proof blocks PASS.
+
+## Contract test
+
+- **Test file:** `tests/contract/81-printed-table-pairs.test.ts`
+- **Assertions digest:** `sha256:5fd33935f4a65ce09a5f136313ed14ef2c57214f6d63c1f62dbae17a8ac0cba4`
+- **Oracle proof:** On bb8d73f Check 1 exits 1, three failures, four passes, no skips. Both coverage cases yield mismatch instead of matched, as does the signed table with a cross-reference. The unchanged table without that line matches at tier A.
+
+## Preparation receipt
+
+Ordinary offline preparation trial. Synthetic input at the public auditChart seam. Checked negative controls against the same rows. In particular the cross-reference removed restores the bar positive, a false category sharing one word could otherwise pass, and the incorrect point exists in a different table only. The two valid axis descriptions and both bar positives must also pass so a blanket refusal cannot succeed. Author lesson lookup, strict lint and digest checked. Parent records common green, admission and usage. Optional cold read, claims closure and broader rehearsal omitted. Recheck the original local papers separately after landing.
+
+## Out of scope
+
+No automatic enforcement, generic table inference, website or publication work.
+
+## Budget
+
+- **Worker wall-clock:** 60 minutes
+- **Verifier wall-clock:** 30 minutes
+- **Spend basis:** 3M cache-inclusive tokens per first pair with a default 9M loop allowance. Ten total starts subject to earlier limits.
+
+## Dispatch envelope
+
+Return all commands, exits, case counts, modified files and the scope of the synthetic evidence.
+
+## Family-specific notes
+
+None.
