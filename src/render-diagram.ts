@@ -1,15 +1,29 @@
-// Standalone offline renderer for sourced process, cycle and binary decision diagrams.
+// Standalone offline renderer for sourced process, cycle, binary decision and architecture diagrams.
 // Usage: node --require ts-node/register src/render-diagram.ts INPUT.json OUTPUT_DIR
 import { closeSync, existsSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { diagramSvg, researchDiagram } from "./vendor/research-diagram";
 
 const SOURCE_REF_MAX = 160;
+const LABEL_MAX = 80;
+const COMPONENTS_MIN = 2;
+const COMPONENTS_MAX = 8;
+const RELATIONSHIPS_MIN = 1;
+const RELATIONSHIPS_MAX = 12;
+const ARCHITECTURE_KEYS = ["sourceRef", "components", "relationships"];
 const OUTPUT_NAMES = ["diagram.json", "diagram.svg", "metadata.json", "diagram.txt"] as const;
 
 type ProcessSpec = { sourceRef: string; steps: string[]; cycle?: boolean };
 type DecisionSpec = { sourceRef: string; steps: { question: string; no: string }[]; yes: string };
-export type DiagramSpec = ProcessSpec | DecisionSpec;
+type Relationship = { from: number; to: number; label: string };
+type ArchitectureSpec = { sourceRef: string; components: string[]; relationships: Relationship[] };
+export type DiagramSpec = ProcessSpec | DecisionSpec | ArchitectureSpec;
+
+export interface DiagramDrawing {
+  caption: string;
+  alt: string;
+  dot: string;
+}
 
 export interface RenderedDiagram {
   spec: DiagramSpec;
@@ -39,9 +53,53 @@ function plainText(value: unknown, max: number, where: string): string {
   return value.trim().replace(/\s+/g, " ");
 }
 
+function hasKey(value: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(value, key);
+}
+
+function isArchitecture(spec: DiagramSpec): spec is ArchitectureSpec {
+  return hasKey(spec, "components");
+}
+
+function endpoint(value: unknown, count: number, where: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value >= count) {
+    throw new Error(`${where} must be a component index from 0 to ${count - 1}`);
+  }
+  return value;
+}
+
+function validateArchitecture(value: Record<string, unknown>): ArchitectureSpec {
+  const mixed = Object.keys(value).filter(key => !ARCHITECTURE_KEYS.includes(key));
+  if (mixed.length) {
+    throw new Error(`Architecture spec takes exactly sourceRef, components and relationships; refusing ${mixed.join(", ")}`);
+  }
+  requireExactKeys(value, ARCHITECTURE_KEYS, [], "Architecture spec");
+  const { components, relationships } = value;
+  if (!Array.isArray(components) || components.length < COMPONENTS_MIN || components.length > COMPONENTS_MAX) {
+    throw new Error(`components must be a list of ${COMPONENTS_MIN}–${COMPONENTS_MAX} labels`);
+  }
+  const names = components.map((name, i) => plainText(name, LABEL_MAX, `Component ${i}`));
+  const duplicate = names.find((name, i) => names.indexOf(name) !== i);
+  if (duplicate !== undefined) throw new Error(`components must be distinct; "${duplicate}" repeats`);
+  if (!Array.isArray(relationships) || relationships.length < RELATIONSHIPS_MIN || relationships.length > RELATIONSHIPS_MAX) {
+    throw new Error(`relationships must be a list of ${RELATIONSHIPS_MIN}–${RELATIONSHIPS_MAX} entries`);
+  }
+  relationships.forEach((link, i) => {
+    const where = `Relationship ${i}`;
+    if (!isPlainObject(link)) throw new Error(`${where} must be a {from, to, label} object`);
+    requireExactKeys(link, ["from", "to", "label"], [], where);
+    const from = endpoint(link.from, names.length, `${where} from`);
+    const to = endpoint(link.to, names.length, `${where} to`);
+    if (from === to) throw new Error(`${where} must link two different components`);
+    plainText(link.label, LABEL_MAX, `${where} label`);
+  });
+  return value as ArchitectureSpec;
+}
+
 export function validateSpec(value: unknown): DiagramSpec {
   if (!isPlainObject(value)) throw new Error("Diagram spec must be a JSON object");
   plainText(value.sourceRef, SOURCE_REF_MAX, "sourceRef");
+  if (hasKey(value, "components") || hasKey(value, "relationships")) return validateArchitecture(value);
   const { steps } = value;
   if (!Array.isArray(steps) || steps.length < 2 || steps.length > 6) throw new Error("steps must be a list of 2–6 entries");
 
@@ -66,11 +124,49 @@ function assertSelfContainedSvg(svg: string): void {
   }
 }
 
+// Labels enter DOT only as quoted strings. Graphviz decodes entities inside them,
+// so a literal ampersand is escaped to keep text such as "R&amp;D" verbatim.
+function dotString(text: string): string {
+  const lines: string[] = [];
+  for (const word of text.split(" ")) {
+    const last = lines[lines.length - 1];
+    if (last && last.length + word.length < 21) lines[lines.length - 1] += " " + word;
+    else lines.push(word);
+  }
+  return JSON.stringify(lines.join("\n")).replace(/&/g, "&amp;");
+}
+
+export function architectureDrawing(spec: ArchitectureSpec): DiagramDrawing {
+  const names = spec.components.map((name, i) => plainText(name, LABEL_MAX, `Component ${i}`));
+  const links = spec.relationships.map(({ from, to, label }, i) => ({
+    from, to, label: plainText(label, LABEL_MAX, `Relationship ${i} label`),
+  }));
+  const dot = [
+    "digraph architecture {",
+    'graph [bgcolor="transparent", ranksep=.5, nodesep=.4, pad=.04, outputorder=edgesfirst]',
+    'node [shape=box, style="filled", fontname="Arial", fontsize=16, fontcolor="#1E3047", color="#253453", fillcolor="#FFFFFF", margin=".09,.09"]',
+    'edge [fontname="Arial", fontsize=14, fontcolor="#1E3047", color="#6B7A90", penwidth=1.2]',
+    ...names.map((name, i) => `n${i} [label=${dotString(name)}]`),
+    ...links.map(({ from, to, label }) => `n${from} -> n${to} [label=${dotString(label)}]`),
+    "}",
+  ].join("\n");
+  const alt = [
+    `Components: ${names.join(", ")}.`,
+    ...links.map(({ from, to, label }) => `${names[from]} → ${names[to]}: ${label}.`),
+  ].join(" ");
+  return { caption: "Architecture", alt, dot };
+}
+
+function processDrawing(spec: ProcessSpec | DecisionSpec): DiagramDrawing {
+  const { sourceRef: _omitted, ...drawing } = spec;
+  const { caption, alt, dot } = researchDiagram(JSON.stringify(drawing));
+  return { caption, alt, dot };
+}
+
 export function renderDiagram(value: unknown): RenderedDiagram {
   const spec = validateSpec(value);
   const sourceRef = plainText(spec.sourceRef, SOURCE_REF_MAX, "sourceRef");
-  const { sourceRef: _omitted, ...drawing } = spec;
-  const diagram = researchDiagram(JSON.stringify(drawing));
+  const diagram = isArchitecture(spec) ? architectureDrawing(spec) : processDrawing(spec);
   let svg: string;
   try {
     svg = diagramSvg(diagram.dot);
