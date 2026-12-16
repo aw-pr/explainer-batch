@@ -124,6 +124,8 @@ export interface FigureSourceRequest {
   source: NonNullable<RequestState['source']>;
   imageOverride?: ImageOverride;
   figureCandidates?: FigureCandidate[];
+  /** Try only the single embedded image; a miss drops the figure with no region crop or vision call. */
+  embeddedOnly?: boolean;
 }
 
 function originatingPdf(source: FigureSourceRequest['source']): string | null {
@@ -140,17 +142,23 @@ export type LocalCapture = { figure: FigureAsset } | { miss: string };
  * renders the model's figure in place of an unparseable pin. The page override
  * is only a hint, so the located page is kept. Caption and alt text each fall
  * back to the fresh caption independently. A miss names why and tries no other
- * route.
+ * route. With `embeddedOnly` the vector region step is skipped as well.
  */
 export function captureLocalFigure(
-  output: unknown, pdfPath: string | null, override?: ImageOverride,
+  output: unknown, pdfPath: string | null, override?: ImageOverride, embeddedOnly = false,
 ): LocalCapture {
   const request = buildFigureRequest({ output, override, source: { ...(pdfPath && { pdfPath }) } });
   const unparsedPin = Boolean(override?.source_figure?.trim()) && !request.pinned;
   const located = locateEmbeddedFigure(request) ?? (unparsedPin
     ? { ok: false as const, reason: `"${override!.source_figure}" is not a figure label` }
-    : locateVectorFigure(request));
-  if (located.ok === false) return { miss: `no single embedded image or bounded local figure (${located.reason})` };
+    : embeddedOnly
+      ? { ok: false as const, reason: 'embedded-only capture' }
+      : locateVectorFigure(request));
+  if (located.ok === false) {
+    return { miss: embeddedOnly
+      ? `no single embedded image (${located.reason})`
+      : `no single embedded image or bounded local figure (${located.reason})` };
+  }
   return { figure: {
     label: formatLabel(located.label),
     caption: override?.caption ?? located.captionText!,
@@ -172,12 +180,14 @@ export async function locateLeadFigure(
   const pdfPath = originatingPdf(request.source);
   const url = !pdfPath && request.source.kind === 'url' ? request.source.url ?? null : null;
   if (!pdfPath && !url) return null;
+  if (request.embeddedOnly && !pdfPath) return null;
   const snapshotCandidates = url ? request.figureCandidates : undefined;
-  const local = captureLocalFigure(wire, pdfPath, override);
+  const local = captureLocalFigure(wire, pdfPath, override, request.embeddedOnly);
   if ('figure' in local) {
     console.log(`  ✓ ${customId}: figure via ${local.figure.provenance} (p.${local.figure.page})`);
     return local.figure;
   }
+  if (request.embeddedOnly) return null;
   const result = await extractFigureViaVlm({
     pdfPath, url, snapshotCandidates,
     override: { ...override, source_figure: override?.source_figure ?? wire.figure_request.label },

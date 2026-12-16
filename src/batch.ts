@@ -21,6 +21,7 @@ import type { InputItem } from './preprocess';
 import { ClaudeProvider, OpenAIProvider, detectClaudeAuthMode, isFatalHttpError, openAIJsonSchemaFormat, type ClaudeAuthMode, type ProviderName, type ProviderMessageResponse, type ProviderBatchStatus } from './providers';
 import { wireSchema, structuredOutputEnabled } from './wire-schema';
 import { activeSubscriptionPolicy } from './sync-policy';
+import { savedEditorialProfile, selectedEditorialProfile, type EditorialProfile } from './editorial-profile';
 
 // Optional shared batch-dashboard integration. Defaults to `<repo>/jobs`;
 // override with EXPLAINER_JOBS_DIR. Job-file writes are best-effort: if the
@@ -361,12 +362,16 @@ function createRepairAdapter(
   };
 }
 
+type RepairCall = (instruction: string, payload: string) => Promise<ProviderMessageResponse>;
+
+/** A null `repair` makes no repair call; a profile sets the style policy and figure route. */
 async function saveThroughSeam(
   receipt: CompletionReceipt,
   req: RequestState,
   expectedDate: string,
   repairModel: string,
-  repair: (instruction: string, payload: string) => Promise<ProviderMessageResponse>,
+  repair: RepairCall | null,
+  profile?: EditorialProfile,
 ): Promise<string | null> {
   const checkpoints = new Map<string, unknown>();
   const visionCalls: ReturnedVisionCall[] = [];
@@ -388,14 +393,18 @@ async function saveThroughSeam(
     figurePin: req.imageOverride?.source_figure,
     figure: wire => observeVisionCalls(call => { visionCalls.push(call); }, () => locateLeadFigure(wire, receipt.customId, {
       source, imageOverride: req.imageOverride, figureCandidates: req.figureCandidates,
+      ...(profile?.figure === 'embedded-only' ? { embeddedOnly: true } : {}),
     })),
-    repair: async (instruction, payload) => {
-      const response = await repair(instruction, payload);
-      return {
-        ...receipt, route: receipt.route === 'batch-api' ? 'sync-api' : receipt.route,
-        stage: 'repair', model: repairModel, text: response.text, usage: reportedUsage(response),
-      };
-    },
+    ...(repair ? {
+      repair: async (instruction: string, payload: string) => {
+        const response = await repair(instruction, payload);
+        return {
+          ...receipt, route: receipt.route === 'batch-api' ? 'sync-api' as const : receipt.route,
+          stage: 'repair' as const, model: repairModel, text: response.text, usage: reportedUsage(response),
+        };
+      },
+    } : {}),
+    ...(profile ? { stylePolicy: profile.stylePolicy } : {}),
   };
   let outcome: Awaited<ReturnType<typeof finalizeResult>>;
   try {
@@ -498,22 +507,25 @@ function applyLaneUsage(req: RequestState, model: string, inputTokens: number, o
 }
 
 async function submitClaudeBatch(items: InputItem[]): Promise<BatchState> {
+  const profile = selectedEditorialProfile();
   const modelConfig = getModelConfig('claude');
+  const model = profile?.models.claude ?? modelConfig.batchModel;
   const client = getClaudeClient();
   const submittedAt = new Date().toISOString();
   const expectedDate = dateFromIso(submittedAt);
-  const systemPrompt = buildSystemPrompt();
+  const systemPrompt = buildSystemPrompt(profile?.prompt);
 
   const requests = items.map(item => ({
     customId: item.customId,
-    model: modelConfig.batchModel,
+    model,
     maxTokens: modelConfig.maxTokens,
     system: systemPrompt,
     content: buildClaudeRequestContent(item, buildUserInstruction(expectedDate, item.focusHint, item.imageOverride?.source_figure, item.detectedCitation !== undefined)),
     jsonSchema: wireSchema('claude'),
+    ...(profile ? { effort: profile.effort } : {}),
   }));
 
-  console.log(`  Submitting batch of ${items.length} request(s) using ${modelConfig.batchModel}…`);
+  console.log(`  Submitting batch of ${items.length} request(s) using ${model}${profile ? ` (editorial profile ${profile.name})` : ''}…`);
   const batch = await client.createBatch(requests);
 
   console.log(`  ✓ Batch submitted: ${batch.id}`);
@@ -522,9 +534,10 @@ async function submitClaudeBatch(items: InputItem[]): Promise<BatchState> {
   return {
     id: batch.id,
     provider: 'claude',
-    model: modelConfig.batchModel,
+    model,
     submitted_at: submittedAt,
     status: 'processing',
+    ...(profile ? { editorialProfile: profile.name } : {}),
     requests: Object.fromEntries(
       items.map(item => [item.customId, {
         type: 'explainer' as const,
@@ -581,6 +594,9 @@ async function submitOpenAIBatch(items: InputItem[]): Promise<BatchState> {
     }
   }
   const authMode = client.authMode();
+  // Only an API-key single-stage batch reads the profile; lanes and local Codex keep their behaviour.
+  const profile = authMode === 'api_key' && !lanesEnabled ? selectedEditorialProfile() : undefined;
+  const synthesisModel = profile?.models.openai ?? modelConfig.synthesisModel;
   if (authMode === 'api_key') {
     const uploadedFileIds = await resolveOpenAIFileIds(client, items);
 
@@ -609,13 +625,14 @@ async function submitOpenAIBatch(items: InputItem[]): Promise<BatchState> {
           method: 'POST',
           url: '/v1/responses',
           body: {
-            model: modelConfig.synthesisModel,
+            model: synthesisModel,
             max_output_tokens: modelConfig.synthesisMaxTokens,
-            instructions: buildSystemPrompt(),
+            instructions: buildSystemPrompt(profile?.prompt),
             input: [{ role: 'user' as const, content: buildOpenAIInput(item, uploadedFileIds.get(item.customId) ?? null, userInstruction) }],
             ...(structuredOutputEnabled()
               ? { text: { format: openAIJsonSchemaFormat(wireSchema('openai')) } }
               : {}),
+            ...(profile ? { reasoning: { effort: profile.effort } } : {}),
           },
         }));
       }
@@ -624,7 +641,7 @@ async function submitOpenAIBatch(items: InputItem[]): Promise<BatchState> {
     if (lanesEnabled) {
       console.log(`  Submitting OpenAI lane batch: ${items.length} paper(s) × ${OPENAI_LANES.length} lanes using ${modelConfig.laneModel}…`);
     } else {
-      console.log(`  Submitting OpenAI single-stage batch: ${items.length} paper(s) using ${modelConfig.synthesisModel}…`);
+      console.log(`  Submitting OpenAI single-stage batch: ${items.length} paper(s) using ${synthesisModel}${profile ? ` (editorial profile ${profile.name})` : ''}…`);
     }
     const inputFileId = await client.uploadJsonl(lines.join('\n'));
     const batch = await client.createBatch(inputFileId);
@@ -634,11 +651,12 @@ async function submitOpenAIBatch(items: InputItem[]): Promise<BatchState> {
     return {
       id: batch.id,
       provider: 'openai',
-      model: lanesEnabled ? modelConfig.laneModel : modelConfig.synthesisModel,
+      model: lanesEnabled ? modelConfig.laneModel : synthesisModel,
       lane_model: lanesEnabled ? modelConfig.laneModel : undefined,
-      synthesis_model: modelConfig.synthesisModel,
+      synthesis_model: synthesisModel,
       submitted_at: submittedAt,
       status: 'processing',
+      ...(profile ? { editorialProfile: profile.name } : {}),
       requests,
     };
   }
@@ -687,6 +705,7 @@ async function collectClaude(batchState: BatchState): Promise<void> {
   const freshState = readState();
   const freshBatch = getBatchById(freshState, batchState.id);
   if (!freshBatch) return;
+  const profile = savedEditorialProfile(freshBatch);
   freshBatch.status = 'ended';
   const savedResults: string[] = [];
   const expectedDate = dateFromIso(freshBatch.submitted_at);
@@ -707,7 +726,8 @@ async function collectClaude(batchState: BatchState): Promise<void> {
         buildResultReceipt('claude', 'batch-api', batchState.id, entry.customId, freshBatch.model || modelConfig.batchModel,
           { text: entry.text ?? '', inputTokens: entry.inputTokens ?? null, outputTokens: entry.outputTokens ?? null }),
         req, expectedDate, modelConfig.repairModel,
-        createRepairAdapter(client, 'api_key', modelConfig.repairModel, modelConfig.repairMaxTokens),
+        profile ? null : createRepairAdapter(client, 'api_key', modelConfig.repairModel, modelConfig.repairMaxTokens),
+        profile,
       );
       if (saved) savedResults.push(saved);
     } catch (error) {
@@ -734,6 +754,7 @@ async function collectOpenAI(batchState: BatchState): Promise<void> {
   const expectedDate = dateFromIso(freshBatch.submitted_at);
 
   if (!lanesPresent) {
+    const profile = savedEditorialProfile(freshBatch);
     for await (const entry of client.iterateBatchResults(batchState.id)) {
       const req = freshBatch.requests[entry.customId];
       if (!req || req.type !== 'explainer') continue;
@@ -749,7 +770,8 @@ async function collectOpenAI(batchState: BatchState): Promise<void> {
           buildResultReceipt('openai', 'batch-api', batchState.id, entry.customId, freshBatch.synthesis_model ?? modelConfig.synthesisModel,
             { text: entry.text ?? '', inputTokens: entry.inputTokens ?? null, outputTokens: entry.outputTokens ?? null }),
           req, expectedDate, modelConfig.repairModel,
-          createRepairAdapter(client, 'api_key', modelConfig.repairModel, modelConfig.repairMaxTokens),
+          profile ? null : createRepairAdapter(client, 'api_key', modelConfig.repairModel, modelConfig.repairMaxTokens),
+          profile,
         );
         if (saved) savedResults.push(saved);
       } catch (error) {

@@ -170,11 +170,13 @@ const EMIT_INSTRUCTION = `\n\nReturn the explainer by calling the ${FORCED_TOOL_
 function toolOutputParams(
   model: string,
   system: string,
-  jsonSchema: Record<string, unknown> | undefined
+  jsonSchema: Record<string, unknown> | undefined,
+  thinking = false,
 ): { system: string; tools?: unknown[]; tool_choice?: unknown } {
   if (!jsonSchema || !structuredOutputEnabled()) return { system };
   const tools = [{ name: FORCED_TOOL_NAME, description: 'Emit the explainer as JSON.', input_schema: jsonSchema }];
-  if (acceptsForcedToolChoice(model)) {
+  // Extended thinking accepts only `auto` or `none` tool choice.
+  if (!thinking && acceptsForcedToolChoice(model)) {
     return { system, tools, tool_choice: { type: 'tool', name: FORCED_TOOL_NAME } };
   }
   return { system: system + EMIT_INSTRUCTION, tools, tool_choice: { type: 'auto' } };
@@ -214,9 +216,10 @@ export class ClaudeProvider {
     return this.client;
   }
 
-  async createBatch(requests: Array<{ customId: string; model: string; maxTokens: number; system: string; content: Anthropic.MessageParam['content']; jsonSchema?: Record<string, unknown> }>): Promise<{ id: string; status: string }> {
+  /** `effort` turns on adaptive thinking at that output effort; omitted, the request carries neither control. */
+  async createBatch(requests: Array<{ customId: string; model: string; maxTokens: number; system: string; content: Anthropic.MessageParam['content']; jsonSchema?: Record<string, unknown>; effort?: 'high' }>): Promise<{ id: string; status: string }> {
     const payload = requests.map(req => {
-      const { system, ...toolParams } = toolOutputParams(req.model, req.system, req.jsonSchema);
+      const { system, ...toolParams } = toolOutputParams(req.model, req.system, req.jsonSchema, req.effort !== undefined);
       return {
         custom_id: req.customId,
         params: {
@@ -225,6 +228,9 @@ export class ClaudeProvider {
           system: [{ type: 'text' as const, text: system, cache_control: { type: 'ephemeral' } }] as never,
           messages: [{ role: 'user' as const, content: req.content }],
           ...toolParams,
+          ...(req.effort !== undefined
+            ? { thinking: { type: 'adaptive' as const }, output_config: { effort: req.effort } }
+            : {}),
         },
       };
     });

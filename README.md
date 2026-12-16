@@ -221,6 +221,7 @@ All variables are optional except a provider credential. Set them in `.env`,
 | `CODEX_HOME` | Codex auth directory for OpenAI sync | `~/.codex` |
 | `PROVIDER` | Default provider when no `--provider` flag | `claude` |
 | `OPENAI_USE_LANES` | OpenAI lane mode: `1`, `true` or `yes` (case-insensitive) splits each paper into four lanes; a failed lane fails that paper | unset: one call per paper with the full document |
+| `BATCH_EDITORIAL_PROFILE` | `first-draft-v1` submits a single-stage API batch under the fixed first-draft profile (see [First-draft profile](#first-draft-profile-single-stage-api-batches)); any other non-empty value stops that submission before upload | unset or empty: default prompt, models and finalisation |
 | `MODEL_BATCH` `MODEL_LANE` `MODEL_SYNTHESIS` `MODEL_REPAIR` | Per-stage model overrides | see below |
 | `MAX_TOKENS` `LANE_MAX_TOKENS` `SYNTHESIS_MAX_TOKENS` `REPAIR_MAX_TOKENS` | Per-stage token caps | see below |
 | `EXPLAINER_INPUT_DIR` | Where source PDFs / `urls.txt` / focus sidecars are read | `<repo>/input` |
@@ -416,6 +417,64 @@ label anyway and do not copy scores between them; identical scores for
 identical text are expected and are themselves the evidence that the policy
 made no difference on this paper. Compare against the private key only after
 all four rows are scored.
+
+## First-draft profile (single-stage API batches)
+
+`BATCH_EDITORIAL_PROFILE=first-draft-v1` gives Claude and OpenAI API batches
+one reproducible first-draft setup, so their drafts can be compared without
+later calls changing them. Unset or empty keeps the default behaviour.
+
+```bash
+BATCH_EDITORIAL_PROFILE=first-draft-v1 npm run submit -- --provider claude
+BATCH_EDITORIAL_PROFILE=first-draft-v1 OPENAI_USE_LANES=0 npm run submit -- --provider openai
+npm run poll -- --provider openai <batch-id>   # no profile variable needed
+```
+
+Name the provider with `--provider` on every command, so a `PROVIDER`
+default never picks it for you. `OPENAI_USE_LANES=0` (or unset) keeps OpenAI on
+the single-stage route; the profile does not apply to lanes.
+
+**Where it applies.** Only at submission of a Claude batch or an OpenAI
+API-key single-stage batch. Sync runs, OpenAI lane batches and local Codex
+batches (no `OPENAI_API_KEY`) never read the variable and behave exactly as
+before. On an eligible submission
+any value other than `first-draft-v1` exits with an error before any file
+upload or batch is created. `.env` is fill-only, so a value left there applies
+to every eligible batch: clear it when you are done.
+
+**What it fixes.** Every request uses the relaxed system prompt (the editorial
+brief in place of the headline rules) and a fixed model at high effort:
+
+| Provider | Model | Effort control |
+|---|---|---|
+| Claude | `claude-opus-5-5` | adaptive thinking, `output_config.effort: high`, `auto` tool choice for structured output |
+| OpenAI | `gpt-6.3-astra` | Responses `reasoning.effort: high` |
+
+The configured token caps (`MAX_TOKENS` for Claude, `SYNTHESIS_MAX_TOKENS` for
+OpenAI), focus hints and structured output (`STRUCTURED_OUTPUT`) apply as
+usual. Thinking and reasoning tokens count against the same cap, so a low cap
+can truncate a draft; raise it rather than switching the profile off.
+`MODEL_BATCH` and `MODEL_SYNTHESIS` do not change the profile's model.
+`gpt-6.3-astra` has no row in the pricing snapshot yet, so its ledger entries
+are recorded as unpriced.
+
+**Collection.** The batch records `editorialProfile: "first-draft-v1"` with its
+models in `state.json`, and `poll` reads only that record: the variable, model
+overrides and token settings at poll time make no difference. A batch without
+the field is collected with the defaults. A profile batch is saved through the
+usual finalisation with these differences:
+
+- cosmetic style findings (dashes, spelling, banned phrases) are recorded as
+  warnings, not review issues;
+- no repair call is made, so each draft's ledger holds its one batch synthesis
+  entry;
+- only the PDF's single embedded image is tried for the lead figure; a miss
+  drops it with no region crop or vision call.
+
+Number checks, structural validation, the review folder and error handling
+are unchanged: an unsupported headline number still goes to review with
+`number-not-in-body`, and an article with no sections still fails with
+`INVALID_ARTICLE`.
 
 ## How it works
 

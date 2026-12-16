@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import type { LedgerEntry } from './cost-ledger';
+import type { EditorialProfileName } from './editorial-profile';
 import { LlmContractError } from './llm-contract';
 import type { ProviderName } from './providers';
 import { withStateLock } from './state-v2';
@@ -133,6 +134,8 @@ export interface BatchState {
   subscription_sync?: true;
   /** Id of the run whose failed local PDFs this run retries. */
   retryOf?: string;
+  /** First-draft preset chosen at submission; collection reads only this. Absent means legacy defaults. */
+  editorialProfile?: EditorialProfileName;
   requests: Record<string, RequestState>;
 }
 
