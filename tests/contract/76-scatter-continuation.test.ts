@@ -71,4 +71,42 @@ const negatives = {
 for (const [name, options] of Object.entries(negatives)) {
   test('76: reject ' + name, () => assert.equal(verify(options).pass, false, name));
 }
+
+// A layout extraction can put the percent unit in the caption alone.
+const printedHead = 'Repository       Stars   S    Bounds Cov. Low Commit      Agent target     Licence';
+const printedRows = [
+  'orchard/ash    4,998  46.5  40.1–46.5 97.4     20c5512c5d22 core    MIT',
+  'orchard/birch  9,110  53.1  42.2–56.1 81.2     a64cc35c62b0 main    MIT',
+  'orchard/cedar  6,209  62.7  53.3–66.7 88.6     6246a1122655 cedar   Apache-2.0',
+];
+const printedTail = [
+  'orchard/elm    1,122  75.3  70.3–76.1 92.5     1937ac4525ae tree    MIT',
+  'orchard/fir    5,145  34.8  22.1–42.3 77.1 yes 43354cbb1214 core    MIT',
+  'orchard/oak    3,233  62.7  53.1–71.2 88.6     9c946a768912 oak     MIT',
+];
+function printed(candidate: typeof points, x: string, y: string, unit: string) {
+  const a = pageTextFromLines(43, ['Table S18: Repository assessment results',
+    'Coverage is the percentage assessed. Scores run from zero to one hundred.',
+    '', printedHead, ...printedRows, '', '           43'], true);
+  const b = pageTextFromLines(44, ['Table S18: (continued)', '', printedHead.replaceAll('   ', '  '),
+    ...printedTail, '', 'Table S19: Additional results', printedHead, printedTail[0].replace('75.3', '46.5')], true);
+  return matchSeries({
+    x: { label: x, type: 'linear', unit: '%', values: [] },
+    y: { label: y, unit, scale: 'linear' },
+  }, { name: 'Releases', points: candidate, source: { kind: 'table', ref: 'Table S18', page: 43 } },
+    n => n === 43 ? a : n === 44 ? b : null);
+}
+for (const [x, y, unit] of [
+  ['Coverage: share of applicable capabilities assessed', 'Headline score S (0 to 100)', 'points'],
+  ['Applicable capabilities assessed', 'Overall engineering score', 'points out of 100'],
+]) {
+  test('76: printed percentage column and explicit scale for ' + y, () => {
+    const good = printed(points, x, y, unit);
+    assert.equal(good.pass, true, good.reason);
+    assert.equal(good.page, 43);
+    assert.deepEqual(good.unmatched, []);
+    assert.equal(printed([{x: 92.5, y: 46.5}, ...points.slice(1)], x, y, unit).pass, false);
+    assert.equal(printed(points, x, y, 'seconds').pass, false);
+  });
+}
 // AUTOMETTA-CONTRACT-END

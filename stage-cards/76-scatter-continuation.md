@@ -36,7 +36,7 @@ Let the offline chart audit verify one scatter series across a cited supplementa
 ## Deliverables
 
 1. Extend production matchSeries in `contract/chart-gate/match.ts` for table scatter only. Join a cited Table S-number to the immediately following page only with the same full identifier, explicit (continued) caption and repeated compatible header (same logical columns in order, ignoring spacing). Respect table boundaries. Report the cited start page and empty unmatched on success.
-2. Within the Repository Stars S Bounds Cov. Low Commit layout resolve Coverage (%) to Cov. with percentage cells and Headline score (0 to 100) to S. Keep existing precision and unit rules. Require a distinct complete source row for each point occurrence, in any order, with both coordinates in the proper cells. Never combine independent coordinate hits.
+2. Within the Repository Stars S Bounds Cov. Low Commit layout resolve Coverage (%) to Cov. with percentage cells and Headline score (0 to 100) to S. In this narrowly identified layout accept a bare Cov. number where the caption or header establishes coverage percentages, including condensed column spacing, comma-separated stars, en-dash bounds and optional Low flag. Map the two descriptive axes and point units in the printed fixture only when the paired header and scale evidence agree. Respect conflicting units. Keep other precision and unit rules. Require a distinct complete source row for each point occurrence, in any order, with both coordinates in the proper cells. Never combine independent coordinate hits.
 
 ## Constraints
 
@@ -53,7 +53,7 @@ Keep the public API and existing single-page and non-scatter behaviour. Limit pr
 
 Sol 6.1 judges offline. The following checks and inspections are exhaustive. Record unrelated findings with reproductions in additional_findings. Missing evidence or skipped cases block PASS.
 
-1. Check 1 accepts all six points for S13 and for S4 with reversed points and different header spacing. Both return the cited start page and no unmatched values. Two different repositories support (88.6, 62.7).
+1. Check 1 accepts all six points for S13 and for S4 with reversed points and different header spacing. Both return the cited start page and no unmatched values. Two different repositories support (88.6, 62.7). The printed layout must also work for both equivalent axis descriptions in S18. A known coverage attached to the wrong score or a unit of seconds must fail even if the desired pair appears in S19.
 2. Check 1 rejects (92.5, 46.5) because 46.5 has coverage 97.4 and 92.5 belongs to 75.3. Reject exchanging those coverages even with unchanged coordinate counts, a missing duplicate witness at constant row count, Low substituted for S, an incomplete last row and a last pair beyond the next caption.
 3. Check 1 rejects no caption, no continuation marker, S130, a page gap, missing, changed or reordered repeated headers, Cvx. or Q substituted on both pages, Covariance, Speed and ms. Treat the score unit “0 to 100” as a scale descriptor specific to this layout.
 4. Require Checks 1–4 and `TS_NODE_TRANSPILE_ONLY=1 node --require ts-node/register --test tests/contract/29-*.test.ts tests/contract/64-*.test.ts tests/contract/65-*.test.ts tests/contract/66-*.test.ts tests/contract/69-*.test.ts` green. Inspect `git status --short`, `git diff HEAD` and any new files in the worker tree. Confirm the audit still uses production matchSeries, continuation logic stays scoped, aliases require header evidence, and no generation, threshold, precision, frozen or unrelated changes enter the diff.
@@ -61,8 +61,8 @@ Sol 6.1 judges offline. The following checks and inspections are exhaustive. Rec
 ## Contract test
 
 - **Test file:** `tests/contract/76-scatter-continuation.test.ts`
-- **Assertions digest:** `sha256:709214c5202e98e2b5464efe572fe86314ebd1bbf5be05ff920563caa5caed50`
-- **Oracle proof:** Host Check 1 on a17b0d62323df890ba49f3b6446462d5e210a149 exited 1 (18 pass, 2 fail, 0 skipped). First red “76: join Table S13 with two witnesses for the repeated pair” returned false at pass=true with “Table scatter axes do not name distinct columns in one table header”. S4 failed identically.
+- **Assertions digest:** `sha256:186aca63df062b7586d55b78f3b8e74d95d7faeaf9b9bcfc78825809f773fac6`
+- **Oracle proof:** Host Check 1 on a17b0d62323df890ba49f3b6446462d5e210a149 exited 1 (18 pass, 2 fail, 0 skipped). First red “76: join Table S13 with two witnesses for the repeated pair” returned false at pass=true with “Table scatter axes do not name distinct columns in one table header”. S4 failed identically. The integrated draft on 38f45ab adds the two printed-layout cases with the same expected failure. Host Check 1 reports 18 passes, four failures, zero skips. Each printed refusal shares the successful control except for one coordinate or unit.
 
 ## Preparation receipt
 
