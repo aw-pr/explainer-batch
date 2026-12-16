@@ -95,7 +95,7 @@ async function run(key: string, wire: Record<string, any>) {
   let repairs = 0;
   const map = new Map<string, unknown>();
   const outcome = await seam.finalizeResult(key, receipt(JSON.stringify(wire)), {
-    stamp: { expectedDate: EXPECTED_DATE },
+    stamp: { expectedDate: EXPECTED_DATE, source: { kind: 'url', ref: wire.citation.url } },
     checkpoints: {
       get: (k: string) => map.get(k),
       put: (k: string, value: unknown) => { map.set(k, value); },

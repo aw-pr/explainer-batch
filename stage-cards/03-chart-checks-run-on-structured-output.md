@@ -76,7 +76,7 @@ The verifier will check each of these. Failure of any one is a failure of the st
 ## Contract test
 
 - **Test file:** `tests/contract/03-chart-checks-run-on-structured-output.test.ts`
-- **Assertions digest:** `sha256:1e492f478f2656c5f04a911150c94be1ae114d6fdd5710efd6b05ef260abc982`
+- **Assertions digest:** `sha256:e88deeddc04527f300a6d136851dcfed82d461c28353d130d7c25565ca9f42e1`
 - **Oracle proof:** On `dev` (0cd17d7) all 8 tests fail for the card's reason: `canonicaliseExplainerJson` is not exported, `src/repair.ts` does not exist, and `src/batch.ts` still calls `validateJsonOutput`. A throwaway reference in a detached scratch worktree (the split in `src/output.ts`, one validator line, a 30-line `src/repair.ts`, two wrapper bodies in `src/batch.ts`) passed all 8 with `tsc --noEmit` clean; the worktree was removed and pruned. The test pins every path in `process.env` before loading `src/`, because `src/output.ts` runs the fill-only `.env.local` loader at import time. Its fixture keeps an `image: null` to show nulls are stripped before validation. After the reference run, the fixture's one paragraph was changed to state the pill numbers (12% and 3x), so the clean document stays clean once card 15's number-not-in-body lint lands; red on `dev` was re-run and holds, and the change cannot affect the reference result because no current check reads paragraph text beyond non-emptiness.
 
 ## Out of scope
@@ -109,3 +109,9 @@ Any edit to the frozen contract block fails the stage. The worker runs criteria 
 - **Codex (worker):** workspace-write with no network is enough; the test stubs `fetch` and writes only under the OS temp dir. If `node_modules` is missing in the run worktree, clone it from the main checkout (`cp -cR ../explainer-batch/node_modules node_modules`, an APFS clone, never a symlink). Run commands with stdin from `/dev/null`.
 - **Claude (verifier):** runs unsandboxed; still make no network calls.
 - **Both roles:** do not create `.env.local` in the run worktree.
+
+## Superseded assumptions · 2026-12-16
+
+Card 57 (90a9705) supersedes the earlier fixture assumption. The ordinal and valid chart cases used the same anonymous output name. Both now identify their common source using the citation URL. All seven chart and repair checks remain in force.
+
+The original acceptance record remains in Git at `2802578`. The frozen assertions changed from `sha256:1e492f478f2656c5f04a911150c94be1ae114d6fdd5710efd6b05ef260abc982` to `sha256:e88deeddc04527f300a6d136851dcfed82d461c28353d130d7c25565ca9f42e1`.
