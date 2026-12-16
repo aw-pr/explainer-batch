@@ -7,6 +7,7 @@ import { ExplainerV2, type Chart, type ModelOutputV2 } from '../contract/explain
 import type { FigureAsset } from './finalize';
 import { extractFigureViaVlm } from './figure-vlm';
 import { locateEmbeddedFigure } from './figure-locator/pdf-embedded';
+import { locateVectorFigure } from './figure-locator';
 import { buildFigureRequest } from './figure-locator/request';
 import { formatLabel } from './figure-locator/label';
 import type { ImageOverride } from './preprocess';
@@ -130,23 +131,32 @@ function originatingPdf(source: FigureSourceRequest['source']): string | null {
   return pdfPath && fs.existsSync(pdfPath) ? pdfPath : null;
 }
 
+export type LocalCapture = { figure: FigureAsset } | { miss: string };
+
 /**
- * Embedded-image capture from an explicit local PDF. A parseable pin wins over
- * the article's figure request; the page override is only a hint, so the
- * located page is kept. Caption and alt text each fall back to the fresh
- * caption independently. Returns null on a miss without any other route.
+ * Deterministic capture from an explicit local PDF: a single embedded image
+ * first, then the measured vector region of a uniquely captioned whole figure.
+ * A parseable pin wins over the article's figure request; the region step never
+ * renders the model's figure in place of an unparseable pin. The page override
+ * is only a hint, so the located page is kept. Caption and alt text each fall
+ * back to the fresh caption independently. A miss names why and tries no other
+ * route.
  */
-export function captureEmbeddedFigure(
+export function captureLocalFigure(
   output: unknown, pdfPath: string | null, override?: ImageOverride,
-): FigureAsset | null {
-  const native = locateEmbeddedFigure(buildFigureRequest({ output, override, source: { ...(pdfPath && { pdfPath }) } }));
-  if (!native) return null;
-  return {
-    label: formatLabel(native.label),
-    caption: override?.caption ?? native.captionText!,
-    alt_text: override?.alt_text ?? native.captionText!,
-    bytes: native.bytes, page: native.page, provenance: native.provenance,
-  };
+): LocalCapture {
+  const request = buildFigureRequest({ output, override, source: { ...(pdfPath && { pdfPath }) } });
+  const unparsedPin = Boolean(override?.source_figure?.trim()) && !request.pinned;
+  const located = locateEmbeddedFigure(request) ?? (unparsedPin
+    ? { ok: false as const, reason: `"${override!.source_figure}" is not a figure label` }
+    : locateVectorFigure(request));
+  if (located.ok === false) return { miss: `no single embedded image or bounded local figure (${located.reason})` };
+  return { figure: {
+    label: formatLabel(located.label),
+    caption: override?.caption ?? located.captionText!,
+    alt_text: override?.alt_text ?? located.captionText!,
+    bytes: located.bytes, page: located.page, provenance: located.provenance,
+  } };
 }
 
 /**
@@ -163,10 +173,10 @@ export async function locateLeadFigure(
   const url = !pdfPath && request.source.kind === 'url' ? request.source.url ?? null : null;
   if (!pdfPath && !url) return null;
   const snapshotCandidates = url ? request.figureCandidates : undefined;
-  const native = captureEmbeddedFigure(wire, pdfPath, override);
-  if (native) {
-    console.log(`  ✓ ${customId}: figure via pdf-embedded (p.${native.page})`);
-    return native;
+  const local = captureLocalFigure(wire, pdfPath, override);
+  if ('figure' in local) {
+    console.log(`  ✓ ${customId}: figure via ${local.figure.provenance} (p.${local.figure.page})`);
+    return local.figure;
   }
   const result = await extractFigureViaVlm({
     pdfPath, url, snapshotCandidates,

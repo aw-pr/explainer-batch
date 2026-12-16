@@ -10,7 +10,8 @@
  *
  * A stored native v2 article (version 2) takes an offline path instead: it
  * needs its own `<slug>.json` and the explicit local PDF named by
- * metadata.source, captures the embedded image only (no vision, state or
+ * metadata.source, captures the figure locally (a single embedded image, else
+ * the bounded region of a uniquely captioned whole figure; no vision, state or
  * guessing), and rewrites just lead_figure and its sidecar beside the JSON.
  * The label argument pins over figure_request.label; --page is a hint.
  *
@@ -27,7 +28,7 @@ import { extractFigureViaVlm, contextFromExplainer } from '../src/figure-vlm';
 import { loadDotEnv } from '../src/env';
 import { stampLeadFigure } from '../src/finalize';
 import { parseLabel } from '../src/figure-locator/label';
-import { captureEmbeddedFigure, persistInDirectory } from '../src/output';
+import { captureLocalFigure, persistInDirectory } from '../src/output';
 
 loadDotEnv();
 
@@ -78,10 +79,11 @@ async function refreshNative(raw: unknown): Promise<void> {
   const target = figureLabel ?? article.figure_request?.label;
   if (target === undefined || !parseLabel(target)) refuse('no figure label given and the article has no usable figure_request');
 
-  const figure = captureEmbeddedFigure(article, source, {
+  const capture = captureLocalFigure(article, source, {
     source_figure: figureLabel, caption: captionOverride, alt_text: altOverride, pageHint,
   });
-  if (!figure) refuse(`${target} is not a single embedded image in ${source}; no other route is tried`);
+  if ('miss' in capture) refuse(`${target} has ${capture.miss} in ${source}; no other route is tried`);
+  const { figure } = capture;
 
   const updated = { ...(raw as ExplainerV2), lead_figure: stampLeadFigure(slug, figure) };
   const check = ExplainerV2.safeParse(updated);
