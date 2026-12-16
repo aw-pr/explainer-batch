@@ -261,6 +261,20 @@ export function effectiveFigureRequest(
   return { label: pin, why: same && request ? request.why : '' };
 }
 
+/**
+ * The stored lead_figure for located bytes: the canonical sidecar name under
+ * the slug directory, with hash and pixel size taken from the bytes themselves.
+ */
+export function stampLeadFigure(slug: string, figure: FigureAsset): NonNullable<ExplainerV2['lead_figure']> {
+  const { bytes, ...metadata } = figure;
+  const type = sniffImageType(bytes);
+  if (!type) throw new Error('unrecognised image bytes');
+  return {
+    ...metadata, asset: `${slug}/${assetFileName(parseLabel(metadata.label), type)}`,
+    sha256: createHash('sha256').update(bytes).digest('hex'), ...imageSize(bytes),
+  };
+}
+
 function parseWire(text: string): unknown {
   try { return extractJson(text); } catch { return undefined; }
 }
@@ -390,14 +404,8 @@ export async function finalizeResult(
     let article = stampArtefact(wire as ModelOutputV2, receipt, context.stamp, { issues, dropped: progress.dropped });
     if (figure?.asset) {
       const { bytes: encoded, ...metadata } = figure.asset;
-      const bytes = Buffer.from(encoded, 'base64');
-      const file = assetFileName(parseLabel(metadata.label), sniffImageType(bytes)!);
       article = ExplainerV2.parse({
-        ...article,
-        lead_figure: {
-          ...metadata, asset: `${article.metadata.slug}/${file}`,
-          sha256: createHash('sha256').update(bytes).digest('hex'), ...imageSize(bytes),
-        },
+        ...article, lead_figure: stampLeadFigure(article.metadata.slug, { ...metadata, bytes: Buffer.from(encoded, 'base64') }),
       });
     }
     final = {

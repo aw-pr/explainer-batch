@@ -131,6 +131,25 @@ function originatingPdf(source: FigureSourceRequest['source']): string | null {
 }
 
 /**
+ * Embedded-image capture from an explicit local PDF. A parseable pin wins over
+ * the article's figure request; the page override is only a hint, so the
+ * located page is kept. Caption and alt text each fall back to the fresh
+ * caption independently. Returns null on a miss without any other route.
+ */
+export function captureEmbeddedFigure(
+  output: unknown, pdfPath: string | null, override?: ImageOverride,
+): FigureAsset | null {
+  const native = locateEmbeddedFigure(buildFigureRequest({ output, override, source: { ...(pdfPath && { pdfPath }) } }));
+  if (!native) return null;
+  return {
+    label: formatLabel(native.label),
+    caption: override?.caption ?? native.captionText!,
+    alt_text: override?.alt_text ?? native.captionText!,
+    bytes: native.bytes, page: native.page, provenance: native.provenance,
+  };
+}
+
+/**
  * The operator's image pin wins over the model's figure request. Every input
  * comes from the originating request, never from other batches sharing the
  * ID. Return bytes to the seam so extraction never changes the stored article.
@@ -144,17 +163,10 @@ export async function locateLeadFigure(
   const url = !pdfPath && request.source.kind === 'url' ? request.source.url ?? null : null;
   if (!pdfPath && !url) return null;
   const snapshotCandidates = url ? request.figureCandidates : undefined;
-  const native = locateEmbeddedFigure(buildFigureRequest({
-    output: wire, override, source: { ...(pdfPath && { pdfPath }) },
-  }));
+  const native = captureEmbeddedFigure(wire, pdfPath, override);
   if (native) {
     console.log(`  ✓ ${customId}: figure via pdf-embedded (p.${native.page})`);
-    return {
-      label: formatLabel(native.label),
-      caption: override?.caption ?? native.captionText!,
-      alt_text: override?.alt_text ?? native.captionText!,
-      bytes: native.bytes, page: native.page, provenance: native.provenance,
-    };
+    return native;
   }
   const result = await extractFigureViaVlm({
     pdfPath, url, snapshotCandidates,
@@ -265,6 +277,40 @@ async function assertSaveOwnership(destination: string, article: ExplainerV2, fi
   if (authorised?.lead_figure?.asset !== asset) return refuse(`existing figure ${asset} is not referenced by this article's JSON`);
 }
 
+async function replaceFile(file: string, data: string | Buffer): Promise<void> {
+  const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
+  try {
+    await fs.promises.writeFile(temporary, data, { flag: 'wx' });
+    await fs.promises.rename(temporary, file);
+  } finally {
+    await fs.promises.rm(temporary, { force: true });
+  }
+}
+
+async function writeSidecar(destination: string, article: ExplainerV2, figureBytes?: Buffer): Promise<void> {
+  if (!article.lead_figure) return;
+  if (!figureBytes) throw new Error('Lead figure bytes are required to persist its sidecar');
+  const file = path.join(destination, article.lead_figure.asset);
+  await fs.promises.mkdir(path.dirname(file), { recursive: true });
+  await replaceFile(file, figureBytes);
+}
+
+/**
+ * Writes the article and its lead sidecar into one directory only, after the
+ * ownership guard, through temporary files renamed into place: sidecar first,
+ * then `<slug>.json`.
+ */
+export async function persistInDirectory(
+  directory: string, article: ExplainerV2, figureBytes?: Buffer,
+): Promise<string> {
+  const jsonPath = path.join(directory, `${article.metadata.slug}.json`);
+  await assertSaveOwnership(directory, article, figureBytes);
+  await fs.promises.mkdir(directory, { recursive: true });
+  await writeSidecar(directory, article, figureBytes);
+  await replaceFile(jsonPath, JSON.stringify(article, null, 2));
+  return jsonPath;
+}
+
 export async function persistArtefact(
   article: ExplainerV2,
   { itemKey, kind, figureBytes }: { itemKey: string; kind: 'success' | 'review'; figureBytes?: Buffer },
@@ -278,37 +324,14 @@ export async function persistArtefact(
 }> {
   const directory = kind === 'review' ? path.join(OUTPUT_DIR, 'review') : OUTPUT_DIR;
   const filename = `${article.metadata.slug}.json`;
-  const jsonPath = path.join(directory, filename);
-  const temporaryPath = path.join(directory, `.${filename}.${randomUUID()}.tmp`);
-  const writeSidecar = async (destination: string): Promise<void> => {
-    if (!article.lead_figure) return;
-    if (!figureBytes) throw new Error('Lead figure bytes are required to persist its sidecar');
-    const file = path.join(destination, article.lead_figure.asset);
-    await fs.promises.mkdir(path.dirname(file), { recursive: true });
-    const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
-    try {
-      await fs.promises.writeFile(temporary, figureBytes, { flag: 'wx' });
-      await fs.promises.rename(temporary, file);
-    } finally {
-      await fs.promises.rm(temporary, { force: true });
-    }
-  };
-  await assertSaveOwnership(directory, article, figureBytes);
-  await fs.promises.mkdir(directory, { recursive: true });
-  try {
-    await writeSidecar(directory);
-    await fs.promises.writeFile(temporaryPath, JSON.stringify(article, null, 2), { encoding: 'utf8', flag: 'wx' });
-    await fs.promises.rename(temporaryPath, jsonPath);
-  } finally {
-    await fs.promises.rm(temporaryPath, { force: true });
-  }
+  const jsonPath = await persistInDirectory(directory, article, figureBytes);
 
   const copy = async (destination: string | null): Promise<'written' | 'skipped' | 'failed'> => {
     if (kind === 'review' || !destination) return 'skipped';
     try {
       await assertSaveOwnership(destination, article, figureBytes);
       await fs.promises.mkdir(destination, { recursive: true });
-      await writeSidecar(destination);
+      await writeSidecar(destination, article, figureBytes);
       await fs.promises.copyFile(jsonPath, path.join(destination, filename));
       return 'written';
     } catch {
