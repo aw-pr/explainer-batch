@@ -216,6 +216,67 @@ function buildOpenAIInput(
   return content;
 }
 
+type OpenAIFileCacheEntry = NonNullable<State['openai_file_cache']>[string];
+
+function usableFileId(entry: { file_id?: unknown } | undefined): string | null {
+  const id = entry?.file_id;
+  return typeof id === 'string' && id.trim() !== '' ? id : null;
+}
+
+// Digest-keyed entries come first so a stale filename-keyed legacy entry for the
+// same bytes is only probed when nothing newer has replaced it.
+function cachedFileIdsFor(digest: string): string[] {
+  const entries = Object.entries(readState().openai_file_cache ?? {});
+  const matching = entries
+    .filter(([key, entry]) => entry?.sha256 === digest || (entry?.sha256 === undefined && key === digest))
+    .sort(([a], [b]) => Number(b === digest) - Number(a === digest));
+  return [...new Set(matching.map(([, entry]) => usableFileId(entry)).filter((id): id is string => id !== null))];
+}
+
+/**
+ * Resolves one Files API id per local PDF content digest for an API-key OpenAI run.
+ * A cached id is reused only once fileExists confirms it; a probe error propagates.
+ * Each new upload is merged into state as a single digest-keyed entry.
+ */
+async function resolveOpenAIFileIds(client: OpenAIProvider, items: InputItem[]): Promise<Map<string, string | null>> {
+  const fileIds = new Map<string, string | null>();
+  const resolvedByDigest = new Map<string, string>();
+  const probed = new Map<string, boolean>();
+  for (const item of items) {
+    if (item.isUrl) {
+      fileIds.set(item.customId, null);
+      continue;
+    }
+    const filePath = item.filePath ?? path.join(__dirname, '..', 'input', item.input);
+    const buffer = fs.readFileSync(filePath);
+    const digest = crypto.createHash('sha256').update(buffer).digest('hex');
+    let fileId = resolvedByDigest.get(digest);
+    if (fileId === undefined) {
+      for (const candidate of cachedFileIdsFor(digest)) {
+        if (!probed.has(candidate)) probed.set(candidate, await client.fileExists(candidate));
+        if (probed.get(candidate)) {
+          fileId = candidate;
+          console.log(`  ↺ Reusing OpenAI file: ${item.input} (${fileId})`);
+          break;
+        }
+      }
+    }
+    if (fileId === undefined) {
+      fileId = await client.uploadFile(buffer, path.basename(filePath), 'user_data');
+      const entry: OpenAIFileCacheEntry = {
+        file_id: fileId,
+        sha256: digest,
+        size_bytes: buffer.length,
+        updated_at: new Date().toISOString(),
+      };
+      mergeOpenAIFileCache({ [digest]: entry });
+    }
+    resolvedByDigest.set(digest, fileId);
+    fileIds.set(item.customId, fileId);
+  }
+  return fileIds;
+}
+
 export function requestToInputItem(customId: string, req: RequestState): InputItem {
   const fallbackIsUrl = /^https?:\/\//i.test(req.input);
   const source = req.source ?? (
@@ -521,41 +582,7 @@ async function submitOpenAIBatch(items: InputItem[]): Promise<BatchState> {
   }
   const authMode = client.authMode();
   if (authMode === 'api_key') {
-    const state = readState();
-    const fileCache = state.openai_file_cache ?? {};
-    let fileCacheChanged = false;
-    const uploadedFileIds = new Map<string, string | null>();
-    for (const item of items) {
-      if (item.isUrl) {
-        uploadedFileIds.set(item.customId, null);
-        continue;
-      }
-      const filePath = item.filePath ?? path.join(__dirname, '..', 'input', item.input);
-      const buffer = fs.readFileSync(filePath);
-      const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
-      const cacheKey = item.input;
-      const cached = fileCache[cacheKey];
-
-      let fileId: string;
-      if (cached && cached.sha256 === sha256 && await client.fileExists(cached.file_id)) {
-        fileId = cached.file_id;
-        console.log(`  ↺ Reusing OpenAI file: ${item.input} (${fileId})`);
-      } else {
-        fileId = await client.uploadFile(buffer, path.basename(filePath), 'user_data');
-        const sizeBytes = fs.statSync(filePath).size;
-        fileCache[cacheKey] = {
-          file_id: fileId,
-          sha256,
-          size_bytes: sizeBytes,
-          updated_at: new Date().toISOString(),
-        };
-        fileCacheChanged = true;
-      }
-      uploadedFileIds.set(item.customId, fileId);
-    }
-    if (fileCacheChanged) {
-      mergeOpenAIFileCache(fileCache);
-    }
+    const uploadedFileIds = await resolveOpenAIFileIds(client, items);
 
     const lines: string[] = [];
     for (const item of items) {
@@ -1028,47 +1055,9 @@ async function runOpenAISync(batchId: string, items: InputItem[]): Promise<void>
   }
 
   const lanesEnabled = useOpenAILanes();
-  const uploadedFileIds = new Map<string, string | null>();
-
-  if (mode === 'api_key') {
-    const state = readState();
-    const fileCache = state.openai_file_cache ?? {};
-    let fileCacheChanged = false;
-
-    for (const item of items) {
-      if (item.isUrl) {
-        uploadedFileIds.set(item.customId, null);
-        continue;
-      }
-      const filePath = item.filePath ?? path.join(__dirname, '..', 'input', item.input);
-      const buffer = fs.readFileSync(filePath);
-      const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
-      const cacheKey = item.input;
-      const cached = fileCache[cacheKey];
-
-      let fileId: string;
-      if (cached && cached.sha256 === sha256 && await client.fileExists(cached.file_id)) {
-        fileId = cached.file_id;
-      } else {
-        fileId = await client.uploadFile(buffer, path.basename(filePath), 'user_data');
-        const sizeBytes = fs.statSync(filePath).size;
-        fileCache[cacheKey] = {
-          file_id: fileId,
-          sha256,
-          size_bytes: sizeBytes,
-          updated_at: new Date().toISOString(),
-        };
-        fileCacheChanged = true;
-      }
-      uploadedFileIds.set(item.customId, fileId);
-    }
-
-    if (fileCacheChanged) {
-      mergeOpenAIFileCache(fileCache);
-    }
-  } else {
-    for (const item of items) uploadedFileIds.set(item.customId, null);
-  }
+  const uploadedFileIds: Map<string, string | null> = mode === 'api_key'
+    ? await resolveOpenAIFileIds(client, items)
+    : new Map(items.map(item => [item.customId, null]));
 
   const freshState = readState();
   const freshBatch = getBatchById(freshState, batchId);
