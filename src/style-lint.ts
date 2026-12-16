@@ -180,6 +180,8 @@ interface Quantity {
   sign: '+' | '-' | null;
   unit: string;
   comparator: string | null;
+  /** An unsigned percentage written as "N% more", which can support the same explicitly positive percentage. */
+  statedMore: boolean;
 }
 
 const UNIT_SPELLINGS: Record<string, string[]> = {
@@ -225,27 +227,44 @@ const QUANTITY = new RegExp(
   'giu',
 );
 const COMPARATOR = /\s+vs\.?\s+([\p{L}\p{N}][\p{L}\p{N}_-]*(?:\.[\p{L}\p{N}]+)*)/uy;
+const MORE_AFTER = /\s+more(?![\p{L}\p{N}_])/iuy;
+const NOT_POSITIVE_BEFORE = /(?:(?<![\p{L}\p{N}_])not\s+|[-\u2212\u2013]\s*)$/iu;
+const FORTUNE_100_NAME_BEFORE = /(?<![\p{L}\p{N}_])Fortune\s+$/u;
+const WORD_CHAR = /[\p{L}\p{N}_]/u;
 
 function quantitiesIn(s: string): Quantity[] {
   const text = stripTags(s).replace(/&#?\w+;/g, ' ');
-  return [...text.matchAll(QUANTITY)].map((m) => {
-    COMPARATOR.lastIndex = (m.index ?? 0) + m[0].length;
+  const quantities: Quantity[] = [];
+  for (const m of text.matchAll(QUANTITY)) {
+    const start = m.index ?? 0;
+    const end = start + m[0].length;
+    const before = text.slice(0, start);
+    if (m[0] === '100' && FORTUNE_100_NAME_BEFORE.test(before) && !WORD_CHAR.test(text.charAt(end))) continue;
+    COMPARATOR.lastIndex = end;
     const comparator = COMPARATOR.exec(text);
     const suffix = m[4] ? UNIT_OF.get(m[4].toLowerCase()) ?? m[4].toLowerCase() : '';
-    return {
+    const sign = m[1] === '+' ? '+' : m[1] ? '-' : null;
+    const unit = `${m[2] ?? ''}${suffix}`;
+    MORE_AFTER.lastIndex = end;
+    quantities.push({
       written: comparator ? `${m[0]}${comparator[0].replace(/\s+/g, ' ')}` : m[0],
       value: m[3].replace(/,/g, ''),
-      sign: m[1] === '+' ? '+' : m[1] ? '-' : null,
-      unit: `${m[2] ?? ''}${suffix}`,
+      sign,
+      unit,
       comparator: comparator ? comparator[1].toLowerCase() : null,
-    };
-  });
+      statedMore: sign === null && unit === '%' && MORE_AFTER.test(text) && !NOT_POSITIVE_BEFORE.test(before),
+    });
+  }
+  return quantities;
 }
 
-/** A claim is supported by an occurrence with the same value and unit, and the same sign and comparator when the claim states them. */
+/**
+ * A claim is supported by an occurrence with the same value and unit, and the same sign and comparator when the
+ * claim states them. An unsigned "N% more" occurrence also supports "+N%".
+ */
 const supports = (evidence: Quantity, claim: Quantity): boolean => evidence.value === claim.value
   && evidence.unit === claim.unit
-  && (claim.sign === null || evidence.sign === claim.sign)
+  && (claim.sign === null || evidence.sign === claim.sign || (claim.sign === '+' && evidence.statedMore))
   && (claim.comparator === null || evidence.comparator === claim.comparator);
 
 function bodyQuantities(j: Obj): Quantity[] {

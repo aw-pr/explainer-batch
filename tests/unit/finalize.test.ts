@@ -478,6 +478,25 @@ test('quantity claims bind sign, unit and comparator to one evidence occurrence'
   assert.doesNotMatch(message, /Change this text to a number/i);
 });
 
+test('"N% more" supports +N% only without a preceding minus, and only a standalone Fortune 100 is a name', () => {
+  const unsupported = (claim: string, evidence: string): string[] => {
+    const wire = article();
+    wire.hero.headline = claim;
+    wire.sections[0].paragraphs = [evidence];
+    wire.sections[1].paragraphs = ['Planning is separate.'];
+    return lintStyle(wire).filter(i => i.check === 'number-not-in-body').map(i => i.message);
+  };
+  assert.deepEqual(unsupported('Gain +20%', 'Teams did 20 percent more work.'), []);
+  assert.deepEqual(unsupported('Gain +20%', 'Teams did <b>20%</b> more work.'), []);
+  for (const evidence of ['Teams did − 20% more work.', 'Q2−20% more work.', 'Teams did not  20% more work.']) {
+    assert.equal(unsupported('Gain +20%', evidence).length, 1, evidence);
+  }
+  for (const claim of ['Fortune 100th firm', 'Fortune 100abc firm']) {
+    assert.match(unsupported(claim, 'Large firms participated.')[0] ?? '', /Unsupported quantity: 100\. /, claim);
+  }
+  assert.deepEqual(unsupported('Fortune 100, ranked', 'Large firms participated.'), []);
+});
+
 test('pill text quantities need matching body evidence', () => {
   const wire = article();
   wire.top_block = { kind: 'pills', pills: [{ lead: 'Audit', text: 'Took 91 ms' }, { lead: 'Policy', text: 'Limits execution' }] };
