@@ -57,7 +57,7 @@ test('66: read-only evidence report', t => {
   assert.ok(fs.existsSync('scripts/chart-gate-sweep.ts'), '66: offline chart audit missing');
   const run = spawnSync(process.execPath, ['--require','ts-node/register','-e',
     '(' + probe.toString() + ')()', 'scripts/chart-gate-sweep.ts', '--articles', articles, '--pdf-dir', pdfs],
-    { encoding: 'utf8', timeout: 20000, env: { HOME: home, PATH: home, TMPDIR: home, TS_NODE_TRANSPILE_ONLY: '1',
+    { encoding: 'utf8', timeout: 20000, env: { HOME: home, PATH: home, TMPDIR: home, DISABLE_V8_COMPILE_CACHE: '1', TS_NODE_TRANSPILE_ONLY: '1',
       EXPLAINER_OUTPUT_DIR: articles, EXPLAINER_STATE_FILE: path.join(home,'state.json'), WEBSITE_REPO: '', EXPLAINER_OBSIDIAN_DIR: '' } });
   assert.ifError(run.error);
   assert.equal(run.status, 0, run.stderr);

@@ -15,7 +15,7 @@
 - **Dispatch:** serial
 - **Worktree dependencies:** local-copy
 - **Recovery attempts:** 10
-- **Recovery attempt:** 1
+- **Recovery attempt:** 3
 - **Amendment authority:** park
 - **Pairing rationale:** Opus traces chart evidence through structural and numeric checks. Sol 6.1 independently replays the offline cases and checks the wiring.
 - **Open decisions:** none
@@ -65,7 +65,7 @@ Sol 6.1 judges all criteria offline. Use Check 1 for named cases and inspect the
 ## Contract test
 
 - **Test file:** `tests/contract/66-chart-audit.test.ts`
-- **Assertions digest:** `sha256:bb765a043b96c21827e2f73e3dcfbc3e8f827268ebf4bb12ce8753cdcd05036d`
+- **Assertions digest:** `sha256:0ec9a85d6a1fb56f7f2844f7d5764130d5a86d74a17114374748afd08d5d0936`
 - **Oracle proof:** Check 1 on 5b8bc91 exited 1. 1 failed, 0 passed or skipped. Three stored articles parsed with the existing validator and the four input files were snapshotted before the missing audit script assertion. The CLI assertions require that deliverable. The 64 and 65 tests cover the matching cases independently.
 
 ## Preparation receipt
@@ -89,3 +89,20 @@ Return the patch, command results and case counts, including regressions and gap
 ## Family-specific notes
 
 None.
+
+
+## Recovery log
+
+1. 2026-12-15T22:47:28Z, base 1a9ee19e3c949e1850f16a32f1dc983028e87992. Provider quota interrupted the worker. Work preserved at dd92564384f0bd3822f5cb528fcced2184e6f12d. Resume after reset counted as attempt 2.
+2. 2026-12-15T23:41:36Z, base cac09dab8e912467c05e00dbf0468fa33319248d. Worker failed before verification. Work preserved at 71ab10d9dc1705a2487b96b1fc064a4c36692eb2. Evidence in state/uat/66-chart-audit/attempt-2/ includes the failed envelope, logs, attempts, both tests and controls. The ts-node loader created its own compile cache in the directory under observation. The original digest was sha256:bb765a043b96c21827e2f73e3dcfbc3e8f827268ebf4bb12ce8753cdcd05036d.
+3. Next dispatch is attempt 3 of 10. The commit containing this re-brief changes only the child environment in the test and the card. No implementation repair is included. On a17b0d6 with the four saved files, Check 1 fails on the cache, passes with the cache disabled, then fails with an injected unexpected write. All 69 focused checks pass including the eight new unit cases. On a17b0d6 without those files the corrected test fails at the missing audit script assertion. All 294 base unit cases, typecheck and contract generation checks pass. This is supplemental preparation evidence. The verifier must judge the full criteria independently.
+
+## Re-brief
+
+Start from the current dispatch base. Restore only the four implementation paths from the second preserved attempt with this command.
+
+```sh
+git restore --source=71ab10d9dc1705a2487b96b1fc064a4c36692eb2 --worktree -- src/chart-gate.ts scripts/chart-gate-sweep.ts tests/unit/chart-gate.test.ts docs/FIGURE-EXTRACTION.md
+```
+
+Keep later changes on the dispatch base. If the documentation changed since the attempt, apply only its added chart evidence section. Inspect all four paths for compatibility, run the complete checks and supply fresh evidence. Do not merge the branch, delete loader files, alter the new frozen test, or write to live article directories. All original acceptance conditions stand.
