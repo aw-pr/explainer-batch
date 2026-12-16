@@ -98,7 +98,7 @@ These five cards extend the same overnight run. The controller owns the session 
 | 72 | Account separately for returned vision calls and extraction lanes | 67 | 2.8M |
 | 73 | Share local PDF uploads by content digest while retaining distinct editorial requests | 72 | 2.1M |
 
-Card 64 fixed the exchanged-score example on the original RuBench PDF. After 65 the original ClawArena-Team Table 3 still fails because the extracted header splits SMS and its positions drift from the data. Card 69 exercises that layout with synthetic rows. Recheck the original privately after landing, including a control that swaps two costs. The separate historical card 15 clean fixture still needs an operator decision. Keep its hash and the new quantity rule unchanged in this batch.
+Card 64 fixed the exchanged-score example on the original RuBench PDF. After 65 the original ClawArena-Team Table 3 still fails because the extracted header splits SMS and its positions drift from the data. Card 69 exercises that layout with synthetic rows. Recheck the original privately after landing, including a control that swaps two costs. Card 60 superseded the old card 15 assumption that a matching digit in a week range could support a percentage. The unchanged historical sample now tests rejection. The other style cases use the release percentage stated in the body.
 
 Cards 70 and 71 deliver standalone explanatory graphics only. The MIT reference fixture is identical to the Research Sweeper generator at 1eb8bff and the Promo Flow vendor copy at preparation. Preserve its notice and versioned specification. Verify process, decision, cycle and component output with installed Graphviz. No change to the shared article contract, default prompt, website, PDF renderer or archive is included.
 
