@@ -74,24 +74,40 @@ function captionPattern(kind: 'table' | 'figure', id: string): RegExp {
   return new RegExp(`^\\s*${prefix}\\s+${escapeRegExp(id)}\\b`, 'i');
 }
 
-function tableRegion(page: PageText, caption: number, tokens: NumberToken[]): Set<number> {
+function scanRegion(
+  page: PageText,
+  caption: number,
+  tokens: NumberToken[],
+  direction: 1 | -1,
+): { lines: number[]; numeric: boolean } {
   const boundary = /^\s*(?:Table|Figure|Fig\.)\s+\S+/i;
   const numericLines = new Set(tokens.map(token => token.line));
-  const scan = (direction: number): { lines: number[]; numeric: boolean } => {
-    const lines = [caption];
-    let numeric = false;
-    let blanks = 0;
-    for (let i = caption + direction; i >= 0 && i < page.lines.length; i += direction) {
-      if (boundary.test(page.lines[i])) break;
-      blanks = page.lines[i].trim() === '' ? blanks + 1 : 0;
-      if (numeric && blanks === 2) break;
-      lines.push(i);
-      if (numericLines.has(i)) numeric = true;
-    }
-    return { lines, numeric };
-  };
-  const down = scan(1);
-  return new Set(down.numeric ? down.lines : scan(-1).lines);
+  const lines = [caption];
+  let numeric = false;
+  let blanks = 0;
+  for (let i = caption + direction; i >= 0 && i < page.lines.length; i += direction) {
+    if (boundary.test(page.lines[i])) break;
+    blanks = page.lines[i].trim() === '' ? blanks + 1 : 0;
+    if (numeric && blanks === 2) break;
+    lines.push(i);
+    if (numericLines.has(i)) numeric = true;
+  }
+  return { lines, numeric };
+}
+
+function tableRegion(page: PageText, caption: number, tokens: NumberToken[]): Set<number> {
+  const down = scanRegion(page, caption, tokens, 1);
+  return new Set(down.numeric ? down.lines : scanRegion(page, caption, tokens, -1).lines);
+}
+
+// Numbers continuing a caption must not hide the table above it, but a table body below keeps the scan below.
+function scatterRegion(page: PageText, caption: number, tokens: NumberToken[]): Set<number> {
+  const down = scanRegion(page, caption, tokens, 1);
+  const tabular = down.lines.some(line => {
+    const cells = line === caption ? [] : gapCells(page.lines[line]);
+    return cells.length > 1 && cells.some(cell => cellNumber(page, line, cell) !== undefined);
+  });
+  return new Set(tabular ? down.lines : scanRegion(page, caption, tokens, -1).lines);
 }
 
 // Two values exchanged between rows that their distinct x labels each identify must not reach tier B.
@@ -126,19 +142,51 @@ interface HeaderCell {
   end: number;
 }
 
+interface HeaderLayout {
+  columns: HeaderCell[];
+  x: number;
+  y: number;
+}
+
+interface ScatterRow {
+  x: NumberToken;
+  y: NumberToken;
+}
+
 const UNIT_ALIASES: Record<string, string> = {
   '$': 'usd', 'us$': 'usd', usd: 'usd', dollar: 'usd', dollars: 'usd',
   '€': 'eur', eur: 'eur', euro: 'eur', euros: 'eur',
   '£': 'gbp', gbp: 'gbp',
   '%': '%', percent: '%', 'per cent': '%', pct: '%',
 };
+const KNOWN_UNITS = new Set(Object.values(UNIT_ALIASES));
 
-function headerCells(line: string): HeaderCell[] {
+// Cells separated by two or more spaces; single spaces stay inside a cell.
+function gapCells(line: string): HeaderCell[] {
   return [...line.matchAll(/\S+(?:[ ]\S+)*/g)].map(match => ({
     text: match[0],
     start: match.index ?? 0,
     end: (match.index ?? 0) + match[0].length,
   }));
+}
+
+function bracketDepth(text: string): number {
+  return (text.match(/[([]/g)?.length ?? 0) - (text.match(/[)\]]/g)?.length ?? 0);
+}
+
+// Single-space separated header words, each bracketed unit kept on the word it qualifies.
+function headerWords(line: string): HeaderCell[] {
+  const words: HeaderCell[] = [];
+  for (const match of line.matchAll(/\S+/g)) {
+    const start = match.index ?? 0;
+    const end = start + match[0].length;
+    const previous = words[words.length - 1];
+    const qualifies = previous !== undefined && line.slice(previous.end, start) === ' '
+      && (bracketDepth(previous.text) > 0 || /^[([]/.test(match[0]));
+    if (qualifies) words[words.length - 1] = { text: line.slice(previous.start, end), start: previous.start, end };
+    else words.push({ text: match[0], start, end });
+  }
+  return words;
 }
 
 function bracketedUnit(text: string | undefined): string | undefined {
@@ -151,29 +199,118 @@ function normaliseUnit(unit: string | undefined): string | undefined {
   return UNIT_ALIASES[text] ?? text;
 }
 
+// A caption that states exactly one recognised unit in brackets sets it for columns that state none.
+function captionUnit(caption: string): string | undefined {
+  const units = new Set([...caption.matchAll(/[([]\s*([^)\]]+?)\s*[)\]]/g)]
+    .map(match => normaliseUnit(match[1]))
+    .filter((unit): unit is string => unit !== undefined && KNOWN_UNITS.has(unit)));
+  return units.size === 1 ? [...units][0] : undefined;
+}
+
 // Units must agree when stated; a unit on only one side cannot be confirmed and so is incompatible.
 function unitsCompatible(axis: string | undefined, column: string | undefined): boolean {
   return normaliseUnit(axis) === normaliseUnit(column);
 }
 
-function nearestCell(token: NumberToken, cells: HeaderCell[]): HeaderCell | undefined {
-  const end = token.column + token.text.length;
-  const centre = (token.column + end) / 2;
-  // Larger overlap wins; without overlap the smaller gap wins; ties go to the nearer centre.
-  const distance = (cell: HeaderCell): [number, number] => [
-    Math.max(token.column, cell.start) - Math.min(end, cell.end),
-    Math.abs(centre - (cell.start + cell.end) / 2),
-  ];
-  let best: HeaderCell | undefined;
-  let bestScore: [number, number] | undefined;
-  for (const cell of cells) {
-    const score = distance(cell);
-    if (!bestScore || score[0] < bestScore[0] || (score[0] === bestScore[0] && score[1] < bestScore[1])) {
-      best = cell;
-      bestScore = score;
+function initials(label: string): string | undefined {
+  const words = label.match(/\p{L}+/gu) ?? [];
+  return words.length >= 2 ? words.map(word => word[0]).join('').toUpperCase() : undefined;
+}
+
+function headerLetters(text: string): string {
+  return text.replace(/[([][^)\]]*[)\]]/g, '').replace(/[^\p{L}]/gu, '');
+}
+
+// A header names an axis by a word of its label or, printed in capitals, by the label's initials.
+function namesAxis(text: string, label: string): boolean {
+  const abbreviation = initials(label);
+  return labelMatches(text, label) || (abbreviation !== undefined && headerLetters(text) === abbreviation);
+}
+
+function axisColumns(columns: HeaderCell[], xLabel: string, yLabel: string): { x: number; y: number } | undefined {
+  const named = (label: string): number[] =>
+    columns.flatMap((column, index) => namesAxis(column.text, label) ? [index] : []);
+  const xs = named(xLabel);
+  const ys = named(yLabel);
+  return xs.length === 1 && ys.length === 1 && xs[0] !== ys[0] ? { x: xs[0], y: ys[0] } : undefined;
+}
+
+// Word runs that name an axis: one word, or single-spaced capitals spelling the label's initials.
+function axisSpans(words: HeaderCell[], label: string): [number, number][] {
+  const abbreviation = initials(label);
+  const spans: [number, number][] = [];
+  for (let start = 0; start < words.length; start++) {
+    if (namesAxis(words[start].text, label)) spans.push([start, start]);
+    if (abbreviation === undefined || !/\p{L}/u.test(words[start].text)) continue;
+    let letters = headerLetters(words[start].text);
+    for (let end = start + 1; end < words.length && abbreviation.startsWith(letters)
+      && letters.length < abbreviation.length; end++) {
+      if (words[end].start - words[end - 1].end !== 1 || !/\p{L}/u.test(words[end].text)) break;
+      letters += headerLetters(words[end].text);
+      if (letters === abbreviation) spans.push([start, end]);
     }
   }
-  return best;
+  return spans;
+}
+
+// Columns in logical order: gap-separated cells, or for a fused header its words with each axis run kept whole.
+function headerLayout(line: string, xLabel: string, yLabel: string): HeaderLayout | undefined {
+  const cells = gapCells(line);
+  const gap = axisColumns(cells, xLabel, yLabel);
+  if (gap) return { columns: cells, ...gap };
+
+  const words = headerWords(line);
+  const xs = axisSpans(words, xLabel);
+  const ys = axisSpans(words, yLabel);
+  if (xs.length !== 1 || ys.length !== 1) return undefined;
+  const [[xStart, xEnd]] = xs;
+  const [[yStart, yEnd]] = ys;
+  if (xStart <= yEnd && yStart <= xEnd) return undefined;
+  const columns: HeaderCell[] = [];
+  let x = -1;
+  let y = -1;
+  for (let i = 0; i < words.length; i++) {
+    const last = i === xStart ? xEnd : i === yStart ? yEnd : i;
+    if (i === xStart) x = columns.length;
+    if (i === yStart) y = columns.length;
+    columns.push({ text: line.slice(words[i].start, words[last].end), start: words[i].start, end: words[last].end });
+    i = last;
+  }
+  return { columns, x, y };
+}
+
+function cellNumber(page: PageText, line: number, cell: HeaderCell): NumberToken | undefined {
+  return page.tokens.find(token => token.line === line && token.column === cell.start && token.text === cell.text);
+}
+
+// A row counts only when its cells match the header one for one and both axis cells hold a single number.
+function scatterRows(page: PageText, rows: number[], layout: HeaderLayout): ScatterRow[] {
+  return rows.flatMap(line => {
+    const cells = gapCells(page.lines[line]);
+    if (cells.length !== layout.columns.length) return [];
+    const x = cellNumber(page, line, cells[layout.x]);
+    const y = cellNumber(page, line, cells[layout.y]);
+    return x && y ? [{ x, y }] : [];
+  });
+}
+
+function scatterBlocks(
+  page: PageText,
+  caption: number,
+  region: Set<number>,
+  xLabel: string,
+  yLabel: string,
+): { layout: HeaderLayout; rows: ScatterRow[] }[] {
+  const lines = [...region].filter(line => line !== caption).sort((a, b) => a - b);
+  const headers = lines.flatMap(line => {
+    const layout = headerLayout(page.lines[line], xLabel, yLabel);
+    return layout ? [{ line, layout }] : [];
+  });
+  return headers.map((header, index) => {
+    const next = headers[index + 1]?.line ?? Infinity;
+    const rows = lines.filter(line => line > header.line && line < next);
+    return { layout: header.layout, rows: scatterRows(page, rows, header.layout) };
+  }).filter(block => block.rows.length > 0);
 }
 
 // Each point must sit in one data row of the cited table, x in the x-axis column and y in the y-axis column.
@@ -191,46 +328,33 @@ function scatterVerdict(
   const yLabel = chart.y?.label;
   if (!xLabel?.trim() || !yLabel?.trim()) return fail('Table scatter needs axis labels naming its table columns');
 
-  const lines = [...region].filter(line => line !== caption).sort((a, b) => a - b);
-  const headers = lines.flatMap(line => {
-    const cells = headerCells(page.lines[line]);
-    const xCells = cells.filter(cell => labelMatches(cell.text, xLabel));
-    const yCells = cells.filter(cell => labelMatches(cell.text, yLabel));
-    return xCells.length === 1 && yCells.length === 1 && xCells[0] !== yCells[0]
-      ? [{ line, cells, xCell: xCells[0], yCell: yCells[0] }] : [];
-  });
-  if (headers.length === 0) return fail('Table scatter axes do not name distinct columns in one table header');
+  const found = scatterBlocks(page, caption, region, xLabel, yLabel);
+  if (found.length === 0) return fail('Table scatter axes do not name distinct columns in one table header');
 
   const xPercent = [chart.x.unit, xLabel].some(text => text?.includes('%'));
   const matchX = (value: number, token: NumberToken): boolean =>
     valueMatchesToken(value, token, { percentAxis: xPercent });
-  const blocks = headers.map((header, index) => {
-    const next = headers[index + 1]?.line ?? Infinity;
-    const rows = lines.filter(line => line > header.line && line < next);
-    const assigned = page.tokens.filter(token => rows.includes(token.line))
-      .map(token => ({ token, cell: nearestCell(token, header.cells) }));
-    const xTokens = assigned.filter(item => item.cell === header.xCell).map(item => item.token);
-    const yTokens = assigned.filter(item => item.cell === header.yCell).map(item => item.token);
-    const columnUnit = (cell: HeaderCell, tokens: NumberToken[]): string | undefined =>
-      bracketedUnit(cell.text) ?? (tokens.length > 0 && tokens.every(token => token.percent) ? '%' : undefined);
-    const compatible = unitsCompatible(chart.x.unit ?? bracketedUnit(xLabel), columnUnit(header.xCell, xTokens))
-      && unitsCompatible(chart.y?.unit ?? bracketedUnit(yLabel), columnUnit(header.yCell, yTokens));
-    return { compatible, xTokens, yTokens };
-  }).filter(block => block.compatible);
+  const tableUnit = captionUnit(page.lines[caption]);
+  const columnUnit = (cell: HeaderCell, tokens: NumberToken[]): string | undefined =>
+    bracketedUnit(cell.text) ?? (tokens.every(token => token.percent) ? '%' : tableUnit);
+  const blocks = found.filter(({ layout, rows }) =>
+    unitsCompatible(chart.x.unit ?? bracketedUnit(xLabel), columnUnit(layout.columns[layout.x], rows.map(row => row.x)))
+    && unitsCompatible(chart.y?.unit ?? bracketedUnit(yLabel), columnUnit(layout.columns[layout.y], rows.map(row => row.y))));
   if (blocks.length === 0) return fail('Table scatter units are incompatible with the cited table columns');
 
+  const rows = blocks.flatMap(block => block.rows);
   const unmatched: number[] = [];
   for (const point of points) {
     if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) {
       unmatched.push(point.x, point.y);
       continue;
     }
-    const xs = blocks.flatMap(block => block.xTokens.filter(token => matchX(point.x, token)));
-    const ys = blocks.flatMap(block => block.yTokens.filter(token => matchY(point.y, token)));
-    if (xs.some(x => ys.some(y => y.line === x.line))) continue;
-    if (xs.length === 0) unmatched.push(point.x);
-    if (ys.length === 0) unmatched.push(point.y);
-    if (xs.length > 0 && ys.length > 0) unmatched.push(point.x, point.y);
+    if (rows.some(row => matchX(point.x, row.x) && matchY(point.y, row.y))) continue;
+    const xFound = rows.some(row => matchX(point.x, row.x));
+    const yFound = rows.some(row => matchY(point.y, row.y));
+    if (!xFound) unmatched.push(point.x);
+    if (!yFound) unmatched.push(point.y);
+    if (xFound && yFound) unmatched.push(point.x, point.y);
   }
   return unmatched.length === 0 ? { pass: true, tier: 'A', unmatched: [] }
     : fail('Table scatter points do not pair x and y values in one row of the cited table', unmatched);
@@ -277,7 +401,7 @@ export function matchSeries(
         verdict = fail(`Table ${tableId ?? ref} not found`);
       } else if (scatter) {
         foundTable = true;
-        verdict = scatterVerdict(chart, scatter, page, caption, tableRegion(page, caption, tokens), matches);
+        verdict = scatterVerdict(chart, scatter, page, caption, scatterRegion(page, caption, tokens), matches);
       } else {
         foundTable = true;
         const region = tableRegion(page, caption, tokens);
