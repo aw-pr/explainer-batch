@@ -400,6 +400,49 @@ Limitations:
   does not mean the draft passes every save check.
 - The sweep's chart limitations above apply unchanged.
 
+## Visual review sheet (advisory-only)
+
+`scripts/visual-review.ts` lets an editor compare one stored v2 draft's
+lead-image request with the real pages of its source PDF, then decide by
+hand whether to keep any lead image. It prints one static HTML page to
+stdout. Redirect it to a fresh local file and open that file yourself:
+
+```sh
+node -r ts-node/register scripts/visual-review.ts \
+  --article <draft_explainer.json> --pdf <source.pdf> > /tmp/visual-review.html
+```
+
+Both flags are required, and environment defaults are never used. The
+PDF given by `--pdf` is always the one used, even when the draft's
+`metadata.source` names another. The article must pass `ExplainerV2`
+validation. Bad arguments exit 2, and an unreadable or invalid article or
+a PDF that Poppler cannot read exits 1. Both leave stdout empty. Use a new
+output file rather than overwriting a draft or anything you want to keep.
+
+Requires Poppler (`pdftotext` for the caption index, `pdftoppm` for
+previews; see Dependencies).
+
+The sheet shows:
+
+- the draft's hero headline;
+- the requested figure label and the draft's `why`, or "Requested figure:
+  none";
+- "Generated charts: N" with each chart title, as competing visuals;
+- every `Figure` caption from `buildCaptionIndex`, each in its own block
+  with its full caption text, its page number and a full-page 900 px PNG
+  preview of that page from `renderPdfPage`, embedded as a base64 data
+  URL. The figure that the draft requests is marked;
+- one "Keep ..." option per figure, plus "Keep none".
+
+Interpretation is advisory-only. The sheet saves no choice and never picks
+a figure automatically. It also writes no article, sidecar, state, staging
+or mirror. The previews are whole pages, not crops, so check that the
+captioned figure is the visual you mean. The only disk use is a
+self-cleaning temporary directory for the page renders. The page is
+self-contained: no scripts, forms, links or external resources, all draft
+and caption text is HTML-escaped, and it holds no local paths. It calls no
+model and does not use the network.
+
 ## Dependencies
 
 - **poppler** (`pdftoppm`, `pdfinfo`, plus `pdftotext`, `pdfimages` and
