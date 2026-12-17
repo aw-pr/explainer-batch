@@ -507,6 +507,25 @@ test('pill text quantities need matching body evidence', () => {
   assert.equal(lintStyle(wire).some(i => i.check === 'number-not-in-body'), false);
 });
 
+test('a leading-only percent vs pair shares % through closing quotes, brackets and tags', () => {
+  const unsupported = (claim: string, evidence: string): string[] => {
+    const wire = article();
+    wire.hero.headline = claim;
+    wire.sections[0].paragraphs = [evidence];
+    wire.sections[1].paragraphs = ['Planning is separate.'];
+    return lintStyle(wire).filter(i => i.check === 'number-not-in-body').map(i => i.message);
+  };
+  for (const evidence of ['The report says “10% vs 33.”', 'The result was (10% vs 33).', 'Rates [10% vs 33.]',
+    'The report says “10% vs 33”.', 'Rates were <em>10% vs 33</em>.', 'Rates were 10% vs 33&rdquo;.']) {
+    assert.deepEqual(unsupported('33%', evidence), [], evidence);
+    assert.deepEqual(unsupported('10% vs 33%', evidence), [], evidence);
+    assert.match(unsupported('33 cases', evidence)[0] ?? '', /^Unsupported quantity: 33\. /, evidence);
+  }
+  for (const evidence of ['Rates were 10% vs 33" wide.', 'Rates were (10% vs 33 ms).']) {
+    assert.equal(unsupported('33%', evidence).length, 1, evidence);
+  }
+});
+
 test('destination copy failures preserve atomic output and review copies are skipped', async () => {
   const staging = path.join(temporary, 'website', 'explainers-new');
   fs.rmSync(staging, { recursive: true, force: true });
