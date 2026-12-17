@@ -87,3 +87,7 @@ Independent serial stage after parent admission. Subscription only for both seat
 ## Family-specific notes
 
 None.
+
+## Recovery log
+
+- Fixer round 1, dispatched 2026-12-17T11:20:43Z on base 16487004fcadaa80571357a1a0d19ae154080d3b. Fixed from 398e9a368c5ef73dca554b2397071d35e2787450 (wip/82-quantity-forms-attempt-1) in 629b3948645d1da5512b964bd7a38a3a2eb4039e. The clause-end test for leading-only-percent vs pairs (CLAUSE_END_AFTER in src/style-lint.ts) only accepted end of string or [.,;:!?] directly followed by whitespace or end. Any closing bracket, closing quote, or a tag or entity blanked to a space between B and the punctuation stopped % sharing. That left a bare right endpoint (false count evidence) and rejected supported percentage claims. Fix: allow optional whitespace (blanked tags/entities), then end of string; or closing brackets or curly quotes followed by whitespace or end; or optional closers, clause punctuation and optional closers (straight quotes included after punctuation), followed by whitespace or end. A bare straight quote directly after B is still not a clause end because 33" or 33' can mean inches or feet. Applies on both sides because claims and body share quantitiesIn.. Evidence in state/uat/82-quantity-forms/fix/1/evidence.md.
