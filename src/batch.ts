@@ -9,10 +9,11 @@ import {
 import { buildSystemPrompt, buildUserInstruction } from './prompt';
 import { saveRawOutput, OUTPUT_DIR, locateLeadFigure } from './output';
 import { finalizeResult, type FinalizeContext } from './finalize';
-import type { NormalizedResult, Route, TokenUsage } from './llm-contract';
+import type { ModelStatus, NormalizedResult, Route, TokenUsage } from './llm-contract';
 import { exportHtmlForJsonFiles } from './html-export';
 import { calcCost, formatUsd } from './pricing';
-import { costCall, summariseLedger, type LedgerEntry } from './cost-ledger';
+import { costCall, knownInputTokens, summariseLedger, type LedgerEntry } from './cost-ledger';
+import { compareReturnedModel } from './batch-usage';
 import { auxiliaryCostLines } from './auxiliary-costs';
 import { observeVisionCalls, type ReturnedVisionCall } from './vision';
 import { loadModelRegistry } from './model-registry';
@@ -364,6 +365,43 @@ function createRepairAdapter(
 
 type RepairCall = (instruction: string, payload: string) => Promise<ProviderMessageResponse>;
 
+interface ModelCheck {
+  returnedModel: string | null;
+  modelStatus: ModelStatus;
+}
+
+type ReturnedBatchItem = {
+  type: string;
+  text?: string;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  returnedModel?: string | null;
+  usage?: TokenUsage;
+};
+
+/**
+ * A first-draft batch result keeps the selected model on its receipt and
+ * carries the iterator's cache-aware usage; the returned model is checked
+ * against the batch's persisted selection before its synthesis call is priced.
+ */
+function firstDraftResult(
+  provider: ProviderName,
+  batchId: string,
+  customId: string,
+  model: string,
+  persistedModel: string | undefined,
+  entry: ReturnedBatchItem,
+): { receipt: CompletionReceipt; modelCheck: ModelCheck } {
+  const receipt = buildResultReceipt(provider, 'batch-api', batchId, customId, model,
+    { text: entry.text ?? '', inputTokens: entry.inputTokens ?? null, outputTokens: entry.outputTokens ?? null });
+  const returnedModel = entry.returnedModel ?? null;
+  const modelStatus = compareReturnedModel(returnedModel, persistedModel);
+  if (modelStatus !== 'matched') {
+    console.warn(`  ⚠ ${customId}: returned model ${returnedModel ?? 'unknown'} does not confirm selected ${persistedModel ?? 'unknown'}; cost left unknown.`);
+  }
+  return { receipt: entry.usage ? { ...receipt, usage: entry.usage } : receipt, modelCheck: { returnedModel, modelStatus } };
+}
+
 /** A null `repair` makes no repair call; a profile sets the style policy and figure route. */
 async function saveThroughSeam(
   receipt: CompletionReceipt,
@@ -372,6 +410,7 @@ async function saveThroughSeam(
   repairModel: string,
   repair: RepairCall | null,
   profile?: EditorialProfile,
+  modelCheck?: ModelCheck,
 ): Promise<string | null> {
   const checkpoints = new Map<string, unknown>();
   const visionCalls: ReturnedVisionCall[] = [];
@@ -412,7 +451,7 @@ async function saveThroughSeam(
   } finally {
     appendVisionLedger(req, priceVisionCalls(receipt.attemptId, visionCalls));
   }
-  applyLedger(req, priceReceipts(outcome.receipts));
+  applyLedger(req, priceReceipts(outcome.receipts, modelCheck));
 
   if (outcome.status === 'errored') {
     req.result = 'errored';
@@ -433,7 +472,7 @@ async function saveThroughSeam(
   return outcome.status === 'succeeded' ? outcome.jsonPath : null;
 }
 
-function priceReceipts(receipts: readonly NormalizedResult[]): LedgerEntry[] {
+function priceReceipts(receipts: readonly NormalizedResult[], modelCheck?: ModelCheck): LedgerEntry[] {
   const registry = loadModelRegistry();
   const at = new Date();
   let repairs = 0;
@@ -441,6 +480,7 @@ function priceReceipts(receipts: readonly NormalizedResult[]): LedgerEntry[] {
     callId: `${receipt.attemptId}:${receipt.stage === 'repair' ? `repair-${++repairs}` : receipt.stage}`,
     attemptId: receipt.attemptId, stage: receipt.stage, provider: receipt.provider,
     route: receipt.route, model: receipt.model, usage: receipt.usage, at,
+    ...(modelCheck && receipt.stage === 'synthesis' ? modelCheck : {}),
   }));
 }
 
@@ -490,7 +530,7 @@ function returnedBatchResponse(entry: { type: string; text?: string; inputTokens
 function applyLedger(req: RequestState, ledger: LedgerEntry[]): void {
   req.ledger = ledger;
   req.usage = {
-    input_tokens: ledger.reduce((sum, entry) => sum + (entry.usage.in ?? 0), 0),
+    input_tokens: ledger.reduce((sum, entry) => sum + knownInputTokens(entry.usage), 0),
     output_tokens: ledger.reduce((sum, entry) => sum + (entry.usage.out ?? 0), 0),
   };
 }
@@ -722,12 +762,15 @@ async function collectClaude(batchState: BatchState): Promise<void> {
     }
 
     try {
+      const model = freshBatch.model || modelConfig.batchModel;
+      const firstDraft = profile
+        ? firstDraftResult('claude', batchState.id, entry.customId, model, freshBatch.model, entry) : null;
       const saved = await saveThroughSeam(
-        buildResultReceipt('claude', 'batch-api', batchState.id, entry.customId, freshBatch.model || modelConfig.batchModel,
+        firstDraft?.receipt ?? buildResultReceipt('claude', 'batch-api', batchState.id, entry.customId, model,
           { text: entry.text ?? '', inputTokens: entry.inputTokens ?? null, outputTokens: entry.outputTokens ?? null }),
         req, expectedDate, modelConfig.repairModel,
         profile ? null : createRepairAdapter(client, 'api_key', modelConfig.repairModel, modelConfig.repairMaxTokens),
-        profile,
+        profile, firstDraft?.modelCheck,
       );
       if (saved) savedResults.push(saved);
     } catch (error) {
@@ -766,12 +809,15 @@ async function collectOpenAI(batchState: BatchState): Promise<void> {
       }
 
       try {
+        const model = freshBatch.synthesis_model ?? modelConfig.synthesisModel;
+        const firstDraft = profile
+          ? firstDraftResult('openai', batchState.id, entry.customId, model, freshBatch.synthesis_model, entry) : null;
         const saved = await saveThroughSeam(
-          buildResultReceipt('openai', 'batch-api', batchState.id, entry.customId, freshBatch.synthesis_model ?? modelConfig.synthesisModel,
+          firstDraft?.receipt ?? buildResultReceipt('openai', 'batch-api', batchState.id, entry.customId, model,
             { text: entry.text ?? '', inputTokens: entry.inputTokens ?? null, outputTokens: entry.outputTokens ?? null }),
           req, expectedDate, modelConfig.repairModel,
           profile ? null : createRepairAdapter(client, 'api_key', modelConfig.repairModel, modelConfig.repairMaxTokens),
-          profile,
+          profile, firstDraft?.modelCheck,
         );
         if (saved) savedResults.push(saved);
       } catch (error) {

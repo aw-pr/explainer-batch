@@ -4,6 +4,8 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { structuredOutputEnabled } from './wire-schema';
+import { anthropicUsage, responsesUsage, returnedModelId } from './batch-usage';
+import type { TokenUsage } from './llm-contract';
 import {
   activeSubscriptionPolicy, codexLoginState, isolatedCodexHome, subscriptionChildEnv, withoutPaidCredentials,
   type SubscriptionPolicy,
@@ -63,6 +65,10 @@ export interface ClaudeBatchResultItem {
   text?: string;
   inputTokens?: number;
   outputTokens?: number;
+  /** On a succeeded item: the nonblank model id the result reported, else null. */
+  returnedModel?: string | null;
+  /** On a succeeded item: disjoint reported usage, cache activity included. */
+  usage?: TokenUsage;
   error?: string;
 }
 
@@ -73,6 +79,10 @@ export interface OpenAIBatchResultItem {
   /** Present on every returned body, including an errored incomplete one; absent when nothing returned. */
   inputTokens?: number | null;
   outputTokens?: number | null;
+  /** On a succeeded item: the nonblank model id the body reported, else null. */
+  returnedModel?: string | null;
+  /** On a succeeded item: disjoint reported usage, cache activity included. */
+  usage?: TokenUsage;
   error?: string;
 }
 
@@ -275,8 +285,10 @@ export class ClaudeProvider {
         customId: item.custom_id,
         type: 'succeeded',
         text,
-        inputTokens: message.usage.input_tokens,
-        outputTokens: message.usage.output_tokens,
+        inputTokens: message.usage?.input_tokens,
+        outputTokens: message.usage?.output_tokens,
+        returnedModel: returnedModelId(message.model),
+        usage: anthropicUsage(message.usage),
       };
     }
   }
@@ -381,6 +393,7 @@ export type OpenAIAuthMode = 'api_key' | 'codex_cli' | 'none';
 interface ResponseUsage {
   input_tokens?: number;
   output_tokens?: number;
+  input_tokens_details?: unknown;
 }
 
 interface ResponsesOutputItem {
@@ -388,6 +401,7 @@ interface ResponsesOutputItem {
 }
 
 interface ResponsesBody {
+  model?: unknown;
   status?: string;
   incomplete_details?: { reason?: string | null };
   output_text?: string;
@@ -605,6 +619,8 @@ export class OpenAIProvider {
           text,
           inputTokens: reportedCount(body.usage?.input_tokens),
           outputTokens: reportedCount(body.usage?.output_tokens),
+          returnedModel: returnedModelId(body.model),
+          usage: responsesUsage(body.usage),
         };
       }
     }

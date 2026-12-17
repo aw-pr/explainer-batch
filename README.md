@@ -455,8 +455,7 @@ OpenAI), focus hints and structured output (`STRUCTURED_OUTPUT`) apply as
 usual. Thinking and reasoning tokens count against the same cap, so a low cap
 can truncate a draft; raise it rather than switching the profile off.
 `MODEL_BATCH` and `MODEL_SYNTHESIS` do not change the profile's model.
-`gpt-6.3-astra` has no row in the pricing snapshot yet, so its ledger entries
-are recorded as unpriced.
+Both models are priced from offline rows; see **Costs** below.
 
 **Collection.** The batch records `editorialProfile: "first-draft-v1"` with its
 models in `state.json`, and `poll` reads only that record: the variable, model
@@ -475,6 +474,56 @@ Number checks, structural validation, the review folder and error handling
 are unchanged: an unsupported headline number still goes to review with
 `number-not-in-body`, and an article with no sections still fails with
 `INVALID_ARTICLE`.
+
+**Costs.** Each draft's synthesis ledger entry keeps the selected model in
+`model` and adds `returned_model` (the model id the result reported, or
+`null`) and `model_status`. The returned id is compared exactly with the
+batch's saved `synthesis_model` (OpenAI) or `model` (Claude): `matched`,
+`unknown` (no id returned, or no saved selection) or `mismatch`. Only a
+`matched` call on the provider that owns the model (per the registry, or the
+offline rows below), on the `batch-api` route, is priced. Otherwise the draft and its usage are kept, a warning is printed
+and recorded, and the charge, API equivalent and saving are `null`.
+
+Usage is stored as disjoint counts, each token in one category:
+
+| Field | Responses (`gpt-6.3-astra`) | Messages (`claude-opus-5-5`) |
+|---|---|---|
+| `in` | `input_tokens` minus `cached_tokens` minus `cache_write_tokens` | `input_tokens` |
+| `cacheRead` | `input_tokens_details.cached_tokens` | `cache_read_input_tokens` |
+| shorter write | `cacheWrite30m` from `ttl_30m_tokens` | `cacheWrite5m` from `ephemeral_5m_input_tokens` |
+| longer write | `cacheWrite12h` from `ttl_12h_tokens` | `cacheWrite1h` from `ephemeral_1h_input_tokens` |
+
+The request's `usage.input_tokens` counts every known input token once
+(272,000 for a Responses call reporting 272,000 inclusive input). Absent cache
+keys are reported zeros; a usage block that is missing altogether leaves every
+count `null` with source `unavailable`. A positive write total without a TTL
+split that adds up to it goes to `cacheWriteUnallocated`, with both TTL
+fields `null` and source `partial`: no write rate applies, so the money is
+unknown. An explicit zero total needs no split.
+
+Offline rates, USD per million tokens, read on 2026-12-16 from the
+[OpenAI](https://developers.openai.com/api/docs/pricing/) and
+[Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) pricing
+pages:
+
+| Model | Route | Input | Output | Cache read | Shorter write | Longer write |
+|---|---|---|---|---|---|---|
+| `gpt-6.3-astra` | standard | 8 | 40 | 0.40 | 10 (30m) | 20 (12h) |
+| `gpt-6.3-astra` | batch | 4 | 20 | 0.20 | 5 (30m) | 10 (12h) |
+| `claude-opus-5-5` | standard | 4 | 20 | 0.20 | 5 (5m) | 8 (1h) |
+| `claude-opus-5-5` | batch | 2 | 10 | 0.10 | 2.5 (5m) | 4 (1h) |
+
+The batch charge uses the batch rates once; the API equivalent uses the
+standard rates; the saving is their difference. `gpt-6.3-astra` rates hold
+through 272,000 raw input tokens inclusive (`maxInputTokens`, counted before
+the cache split); above that, or when any input count is unknown, the call is
+unpriced. A category with no batch rate leaves the charge unknown while the
+API equivalent stays known; no cache rate is ever inferred from plain input.
+These rows supersede the generated snapshot's and any `MCP_MODEL_REGISTRY`
+rows for the same model. A row
+for the model in `config/models.json` or `EXPLAINER_MODEL_REGISTRY` replaces
+the offline row whole. Any unknown call makes the batch summary's charge
+unknown and lists the call id as unpriced.
 
 ## How it works
 
