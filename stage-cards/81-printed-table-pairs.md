@@ -15,7 +15,7 @@
 - **Dispatch:** serial
 - **Worktree dependencies:** local-copy
 - **Recovery attempts:** 10
-- **Recovery attempt:** 6
+- **Recovery attempt:** 7
 - **Amendment authority:** park
 - **Pairing rationale:** Opus handles multi-column extraction and caption context. Sol 6.1 independently checks false matches and audit scope.
 - **Open decisions:** none
@@ -108,3 +108,8 @@ Use the second referee's findings below. Replace the broad word-matching logic w
 Start from 74ec336. Keep the prior fixes and add focused offline unit regressions. In contract/chart-gate/match.ts, bind the counted quantity and period to the measured phrase in the cited change caption, allowing wrapping. For 'Change in monthly new warnings by category', recognise warnings and new warnings with the monthly period. Preserve the monthly faults fixture and approved repository averaging unit. Match the complete numerator against the quantity. Exclude grouping text, subsequent prose and references from both quantity and period evidence. Keep the existing denominator checks. Replay both bar layouts with category per month, category/month, period per month, definition per month and category warnings per month. Also replace 'the period before' with 'the year before' in the averages sentence and try warnings per year. The caption still measures monthly warnings.
 
 For Cov., validate the whole coverage definition or threshold including qualifiers across commas and semicolons before granting the role or percent evidence. Keep semicolon continuations attached regardless of capitalisation. Use complete supported forms with the known low-flag and counted-capability alternatives. Reject unexplained metric qualifiers instead of enumerating forbidden nouns. Replay both frozen axes with first[2] separately set to 'Coverage is reported in percent, using branches as the denominator.', 'Coverage is the percentage assessed, namely branches exercised.', 'Coverage below 70%, measured over branches, is flagged.' and 'Coverage is the percentage assessed; it measures branches exercised.' Require mismatch with no tier for every invalid case. Retain tier A for the original layouts, 'Coverage is the percentage assessed.' and 'Coverage is the percentage of applicable capabilities assessed.' Preserve stage 76, table boundaries, precision, row and sign checks. Leave frozen tests and generic inference unchanged. Run the four card checks and serial regression replay offline and report exits, counts and probe results.
+
+## Recovery log
+
+- Attempt 6 started 2026-12-17T00:52:52Z on 63947bd6c8613bac5651d9b9c43dc5c287ec1149. The verifier passed 1–3 and failed 4–5 on caption boundaries, confirmed by referee round 3. Preserved 7d52989d7013fb0b858dce47975d538ebe1e2724, its verdict and the before/after checks in state/uat/81-printed-table-pairs/attempt-6/.
+- Attempt 7 is the single child repair a0c3f6c4d0a4e9bad002f368a7c5a387b34144bc. The change keeps capitalised wrapped measurements intact and checks a following sentence defining a percentage or its denominator. All 38 earlier cases stayed green. The new probe changed from 20/30 to 30/30. Require independent reassessment of the original criteria, both boundary regressions, unchanged frozen test and all original checks. No change to the allowance or scope.
