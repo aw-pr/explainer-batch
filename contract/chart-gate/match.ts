@@ -1,4 +1,4 @@
-import { NumberToken, tokenisePage, valueMatchesToken } from './numbers';
+import { NumberToken, tokeniseLine, tokenisePage, valueMatchesToken } from './numbers';
 
 export interface PageText {
   page: number;
@@ -74,19 +74,40 @@ function captionPattern(kind: 'table' | 'figure', id: string): RegExp {
   return new RegExp(`^\\s*${prefix}\\s+${escapeRegExp(id)}\\b`, 'i');
 }
 
+const CAPTION_START = /^\s*(?:Table|Figure|Fig\.)\s+\S+/i;
+
+const REFERENCE_LEAD = new Set(['see', 'cf', 'cf.', 'compare', 'in', 'from', 'to', 'of', 'and', 'or', 'by', 'with',
+  'under', 'using', 'per', 'also', 'unlike', 'than']);
+
+// "See / Table 18 for the definitions": a prose line ending in reference language points at another table.
+function crossReference(lines: string[], index: number): boolean {
+  const next = lines[index].match(/^\s*(?:Table|Figure|Fig\.)\s+[A-Za-z]*\d+[A-Za-z]*\s+(\S+)/i)?.[1];
+  if (index === 0 || next === undefined || !/^\p{Ll}/u.test(next) || /^cont/i.test(next)) return false;
+  const previous = lines[index - 1];
+  const cells = gapCells(previous);
+  const tokens = tokeniseLine(previous);
+  const numericCell = cells.some(cell => tokens.some(token => token.column === cell.start && token.text === cell.text));
+  const sentence = cells[0]?.text ?? '';
+  const last = sentence.split(/\s+/).pop()?.toLowerCase() ?? '';
+  return !numericCell && (sentence.match(/\p{L}+/gu)?.length ?? 0) >= 3 && REFERENCE_LEAD.has(last);
+}
+
+function opensCaption(lines: string[], index: number): boolean {
+  return CAPTION_START.test(lines[index]) && !crossReference(lines, index);
+}
+
 function scanRegion(
   page: PageText,
   caption: number,
   tokens: NumberToken[],
   direction: 1 | -1,
 ): { lines: number[]; numeric: boolean } {
-  const boundary = /^\s*(?:Table|Figure|Fig\.)\s+\S+/i;
   const numericLines = new Set(tokens.map(token => token.line));
   const lines = [caption];
   let numeric = false;
   let blanks = 0;
   for (let i = caption + direction; i >= 0 && i < page.lines.length; i += direction) {
-    if (boundary.test(page.lines[i])) break;
+    if (opensCaption(page.lines, i)) break;
     blanks = page.lines[i].trim() === '' ? blanks + 1 : 0;
     if (numeric && blanks === 2) break;
     lines.push(i);
@@ -106,6 +127,9 @@ function scatterRegion(page: PageText, caption: number, tokens: NumberToken[]): 
   const tabular = down.lines.some(line => {
     const cells = line === caption ? [] : gapCells(page.lines[line]);
     return cells.length > 1 && cells.some(cell => cellNumber(page, line, cell) !== undefined);
+  }) || down.lines.some(line => {
+    const layout = assessmentHeader(page.lines[line]);
+    return layout !== undefined && down.lines.some(row => row > line && assessmentCells(page.lines[row], layout.trailing));
   });
   return new Set(tabular ? down.lines : scanRegion(page, caption, tokens, -1).lines);
 }
@@ -352,22 +376,97 @@ const SCALE_WORDS: Record<string, number> = { ten: 10, hundred: 100, 'a hundred'
 
 type AssessmentRole = 'score' | 'coverage';
 
-function contentWords(text: string): Set<string> {
-  return new Set(text.toLowerCase().match(/\p{L}{4,}/gu) ?? []);
+const COVERAGE_SUBJECT = '(?:coverage(?: \\(cov\\.\\))?|cov\\.)';
+const PERCENT_WORD = '(?:%|percent|per cent|percentage)';
+const ASSESSED_CAPABILITIES = '(?:the )?applicable capabilities(?: that (?:are|were|have been))? assessed';
+const PERCENT_THRESHOLD = '(\\d+(?:\\.\\d+)?) ?(?:%|percent|per cent)';
+const COMPARATOR = '(?:below|under|above|over|less than|more than|greater than|at least|at most)';
+const CAPABILITY_ALTERNATIVE = '(?: or (?:for |when |with )?(?:fewer|less) than \\d+ '
+  + '(?:counted |applicable |assessed )?capabilities(?: counted| assessed)?)?';
+const COVERAGE_CONDITION = `coverage (?:is )?${COMPARATOR} ${PERCENT_THRESHOLD}${CAPABILITY_ALTERNATIVE}`;
+const LOW_FLAG = '(?:the table (?:uses|sets|applies|shows) a low flag|a low flag marks rows|rows are flagged (?:as )?low)';
+const FLAGGED = 'flagged(?: as)?(?: low)?';
+
+// Complete clauses that may mention coverage: a percent threshold on coverage itself, with the known low flag and
+// counted-capability alternative, or a definition of coverage as a percentage of the applicable capabilities assessed.
+const COVERAGE_THRESHOLDS = [
+  `${LOW_FLAG} (?:for|when|if|where) ${COVERAGE_CONDITION}`,
+  `rows (?:with|whose) ${COVERAGE_CONDITION} are ${FLAGGED}`,
+  `${COVERAGE_CONDITION} (?:is|are) ${FLAGGED}`,
+].map(form => new RegExp(`^${form}$`));
+const COVERAGE_DEFINITIONS = [
+  `${COVERAGE_SUBJECT} (?:is|denotes|gives|reports) (?:the|a) (percentage|percent|share|proportion|fraction)`
+    + `(?: of ${ASSESSED_CAPABILITIES}| assessed)?`,
+  `${COVERAGE_SUBJECT} is (?:reported |given |expressed |stated |shown )?(?:in|as) (?:a )?(${PERCENT_WORD})`,
+].map(form => new RegExp(`^${form}$`));
+const MENTIONS_COVERAGE = /\bcoverage\b|\bcov\./i;
+// A nearby definition can change the population even without repeating "coverage".
+const CONTINUES_SUBJECT = /^(?:it|its|this|that|these|such)\b/;
+const POPULATION_SUBJECT = /^(?:(?:the|a|an) )?(?:(?:reported|measured|underlying) )?(?:percentage|percent|share|fraction|proportion|ratio|rate|denominator|numerator|population|metric|measure|figure|value)\b/;
+const POPULATION_DETAILS = [
+  /^(?:the )?(?:denominator|population) (?:is|consists of) (?:the )?(?:number of )?(?:all )?applicable capabilities$/,
+  new RegExp('^(?:the )?(?:percentage|share|fraction|proportion) (?:is|measures|denotes|reports) '
+    + '(?:(?:the )?(?:share|percentage|fraction|proportion) of )?' + ASSESSED_CAPABILITIES + '$'),
+];
+
+interface CoverageNote {
+  // Every sentence that mentions coverage is one or more complete supported clauses.
+  valid: boolean;
+  // A supported clause states coverage in percent.
+  percent: boolean;
+  // A supported clause defines coverage.
+  defined: boolean;
 }
 
-// The table note can define coverage as a percentage of something an axis description names.
-function definesCoverage(note: string, label: string): boolean {
-  const definition = note.match(/\bcoverage\s+is\s+the\s+(?:percentage|share|proportion)\b([^.]*)/i)?.[1];
-  if (definition === undefined) return false;
-  const described = contentWords(label);
-  return [...contentWords(definition)].some(word => described.has(word));
+function clauseText(text: string): string {
+  return text.toLowerCase().replace(/\s+/g, ' ').replace(/[.!?]$/, '').trim();
 }
 
-function assessmentRole(label: string, note: string): AssessmentRole | undefined {
-  const score = /\bscores?\b/i.test(label);
-  const coverage = /\bcoverage\b/i.test(label) || definesCoverage(note, label);
-  return score === coverage ? undefined : score ? 'score' : 'coverage';
+// Read every coverage sentence whole, semicolon clauses included; any word outside a supported form rejects the note.
+function readCoverageNote(note: string): CoverageNote {
+  const result: CoverageNote = { valid: true, percent: false, defined: false };
+  let previous = false;
+  for (const sentence of note.split(/(?<=[.!?])\s+(?=\p{Lu})/u)) {
+    const mentions = MENTIONS_COVERAGE.test(sentence);
+    const text = clauseText(sentence);
+    const continuation = previous && (CONTINUES_SUBJECT.test(text) || POPULATION_SUBJECT.test(text));
+    if (!mentions && !continuation) {
+      previous = false;
+      continue;
+    }
+    previous = true;
+    for (const clause of text.split(/\s*;\s*/)) {
+      if (continuation && POPULATION_DETAILS.some(form => form.test(clause))) continue;
+      const threshold = COVERAGE_THRESHOLDS.map(form => clause.match(form)).find(match => match !== null);
+      const definition = COVERAGE_DEFINITIONS.map(form => clause.match(form)).find(match => match !== null);
+      if (threshold && Number(threshold[1]) <= 100) result.percent = true;
+      else if (definition) {
+        result.defined = true;
+        if (/^(?:%|percent|per cent|percentage)$/.test(definition[1])) result.percent = true;
+      } else return { valid: false, percent: false, defined: false };
+    }
+  }
+  return result;
+}
+
+// On a percentage axis, the (share of) applicable capabilities assessed is what the coverage column reports.
+const ASSESSED_SHARE = /^(?:(?:share|percentage|proportion|fraction)\s+of\s+)?(?:the\s+)?applicable\s+capabilities\s+assessed$/i;
+// Once the note defines coverage, a label naming what was assessed also names it.
+const ASSESSED_LABEL = new RegExp('^(?:(?:share|percentage|percent|proportion|fraction)\\s+(?:of\\s+)?)?'
+  + '(?:(?:the\\s+)?(?:applicable\\s+)?capabilities\\s+)?assessed$', 'i');
+// An axis named for coverage may add only percent or a percentage of the applicable capabilities assessed.
+const COVERAGE_QUALIFIER = `(?:${PERCENT_WORD}|(?:(?:the )?(?:share|percentage|proportion|fraction|percent|%) of )?`
+  + `${ASSESSED_CAPABILITIES}(?: \\(%\\))?)`;
+const COVERAGE_LABEL = new RegExp(
+  `^(?:coverage|cov\\.)(?:(?: ?[:,–-] ?| )${COVERAGE_QUALIFIER}| ?\\(${COVERAGE_QUALIFIER}\\))?$`);
+
+function assessmentRole(label: string, coverage: CoverageNote, percentAxis: boolean): AssessmentRole | undefined {
+  const text = label.trim();
+  const score = /\bscores?\b/i.test(text);
+  const named = COVERAGE_LABEL.test(clauseText(text)) || (coverage.defined && ASSESSED_LABEL.test(text))
+    || (percentAxis && ASSESSED_SHARE.test(text));
+  const isCoverage = coverage.valid && named;
+  return score === isCoverage ? undefined : score ? 'score' : 'coverage';
 }
 
 function scaleBounds(text: string): number[] {
@@ -386,8 +485,9 @@ function scoreUnitCompatible(unit: string | undefined, label: string, note: stri
   return stated.length > 0 && [...stated, ...noted].every(bound => bound === SCORE_SCALE) && residue === '';
 }
 
-function coverageUnitCompatible(unit: string | undefined, label: string, note: string, tokens: NumberToken[]): boolean {
-  const percent = tokens.every(token => token.percent) || /\bcoverage\b[^.]*\bpercent(?:age)?\b/i.test(note);
+function coverageUnitCompatible(unit: string | undefined, label: string, coverage: CoverageNote, tokens: NumberToken[])
+  : boolean {
+  const percent = tokens.every(token => token.percent) || coverage.percent;
   return normaliseUnit(unit ?? bracketedUnit(label)) === '%' && percent;
 }
 
@@ -418,16 +518,27 @@ function assessmentCells(line: string, trailing: boolean): Record<AssessmentRole
   return commit === undefined ? undefined : { score, coverage };
 }
 
+// An unpunctuated line up to `last` ends where the next line opens a sentence, so a caption title does not run on.
+function closeLines(lines: string[], last: number, opensSentence: RegExp): string[] {
+  return lines.map((line, index) => {
+    const next = lines.slice(index + 1).find(text => text.trim() !== '');
+    return index <= last && next !== undefined && opensSentence.test(next.trimStart()) && !/[.!?:;,]\s*$/.test(line) && line.trim() !== ''
+      ? `${line.trimEnd()}.` : line;
+  });
+}
+
 function assessmentReader(chart: ChartInput, page: PageText, caption: number, header: number, xLabel: string, yLabel: string)
   : ScatterReader | undefined {
   const layout = assessmentHeader(page.lines[header]);
   if (!layout) return undefined;
-  const note = page.lines.slice(caption, header).join(' ');
-  const xRole = assessmentRole(xLabel, note);
-  const yRole = assessmentRole(yLabel, note);
+  const note = normaliseText(closeLines(page.lines.slice(caption, header), 0, /^\p{Lu}/u).join('\n'));
+  const coverage = readCoverageNote(note);
+  const percentAxis = (unit: string | undefined, label: string): boolean => normaliseUnit(unit ?? bracketedUnit(label)) === '%';
+  const xRole = assessmentRole(xLabel, coverage, percentAxis(chart.x.unit, xLabel));
+  const yRole = assessmentRole(yLabel, coverage, percentAxis(chart.y?.unit, yLabel));
   if (!xRole || !yRole || xRole === yRole) return undefined;
   const compatible = (role: AssessmentRole, unit: string | undefined, label: string, tokens: NumberToken[]): boolean =>
-    role === 'coverage' ? coverageUnitCompatible(unit, label, note, tokens)
+    role === 'coverage' ? coverageUnitCompatible(unit, label, coverage, tokens)
       : scoreUnitCompatible(unit, label, note) && tokens.every(token => token.value >= 0 && token.value <= SCORE_SCALE);
   const read = (source: PageText, lines: number[]): ScatterRow[] => lines.flatMap(line => {
     const cells = assessmentCells(source.lines[line], layout.trailing);
@@ -550,14 +661,191 @@ function continuationSegment(
   start: TableSegment,
   pageText: (page: number) => PageText | null,
 ): TableSegment | undefined {
-  const boundary = /^\s*(?:Table|Figure|Fig\.)\s+\S+/i;
   if (!/^S\d+$/i.test(id) || Math.min(...start.region) !== start.caption
-    || start.page.lines.some((line, index) => index > start.caption && boundary.test(line))) return undefined;
+    || start.page.lines.some((_, index) => index > start.caption && opensCaption(start.page.lines, index))) return undefined;
   const page = pageText(start.page.page + 1);
   if (!page || page.page !== start.page.page + 1) return undefined;
-  const caption = page.lines.findIndex(line => boundary.test(line));
+  const caption = page.lines.findIndex((_, index) => opensCaption(page.lines, index));
   if (caption < 0 || !continuedCaption(id).test(page.lines[caption])) return undefined;
   return { page, caption, region: new Set(scanRegion(page, caption, eligibleTokens(chart, page), 1).lines) };
+}
+
+interface ChangeRow {
+  category: string;
+  change: NumberToken;
+}
+
+// A before-and-after table: a category column, numeric columns, then one Change column.
+function changeHeader(line: string): { columns: HeaderCell[]; change: number } | undefined {
+  const columns = gapCells(line);
+  const changes = columns.flatMap((cell, index) => /^change$/i.test(cell.text) ? [index] : []);
+  if (changes.length !== 1 || changes[0] < 2 || /\d/.test(columns[0].text)) return undefined;
+  return { columns, change: changes[0] };
+}
+
+const PRINTED_CHANGE = /^([+−–-]?\d+(?:\.\d+)?)(?:\s*([↑↓]))?$/;
+
+// The category leads the row, every column up to Change holds one number, and an arrow agrees with the sign.
+function changeRow(page: PageText, line: number, layout: { columns: HeaderCell[]; change: number }): ChangeRow | undefined {
+  const cells = gapCells(page.lines[line]);
+  if (cells.length <= layout.change || cells.length > layout.columns.length
+    || cells[0].end > layout.columns[1].start || /\d/.test(cells[0].text)) return undefined;
+  if (cells.slice(1, layout.change).some(cell => cellNumber(page, line, cell) === undefined)) return undefined;
+  const cell = cells[layout.change];
+  const header = layout.columns[layout.change];
+  if (cell.end <= header.start || cell.start >= header.end) return undefined;
+  const printed = cell.text.match(PRINTED_CHANGE);
+  const change = printed && page.tokens.find(token =>
+    token.line === line && token.column === cell.start && token.text === printed[1]);
+  if (!change || (printed[2] !== undefined && (change.value === 0 || (printed[2] === '↑') !== change.value > 0))) return undefined;
+  return { category: cells[0].text, change };
+}
+
+function categoryWords(text: string): string[] {
+  return text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+}
+
+// The whole category must agree word for word, ignoring case; only the final word may differ by a plural ending.
+function sameCategory(printed: string, label: string): boolean {
+  const a = categoryWords(printed);
+  const b = categoryWords(label);
+  const plural = (x: string, y: string): boolean => x === y || `${x}s` === y || `${y}s` === x || `${x}es` === y || `${y}es` === x;
+  return a.length > 0 && a.length === b.length
+    && a.every((word, index) => word === b[index] || (index === a.length - 1 && plural(word, b[index])));
+}
+
+function namesWord(text: string, word: string): boolean {
+  return categoryWords(text).some(candidate => sameCategory(candidate, word));
+}
+
+interface Period {
+  names: string[];
+  abbreviations: string[];
+  adjectives: string[];
+}
+
+const PERIODS: Period[] = [
+  { names: ['nanosecond'], abbreviations: ['ns', 'nsec'], adjectives: [] },
+  { names: ['microsecond'], abbreviations: ['us', 'µs', 'usec'], adjectives: [] },
+  { names: ['millisecond'], abbreviations: ['ms', 'msec'], adjectives: [] },
+  { names: ['second'], abbreviations: ['s', 'sec'], adjectives: [] },
+  { names: ['minute'], abbreviations: ['min'], adjectives: [] },
+  { names: ['hour'], abbreviations: ['h', 'hr'], adjectives: ['hourly'] },
+  { names: ['day'], abbreviations: ['d'], adjectives: ['daily'] },
+  { names: ['week'], abbreviations: ['wk'], adjectives: ['weekly'] },
+  { names: ['fortnight'], abbreviations: [], adjectives: ['fortnightly'] },
+  { names: ['month'], abbreviations: ['mo', 'mth'], adjectives: ['monthly'] },
+  { names: ['quarter'], abbreviations: ['qtr'], adjectives: ['quarterly'] },
+  { names: ['year', 'annum'], abbreviations: ['yr', 'y'], adjectives: ['yearly', 'annual', 'annually'] },
+  { names: ['decade'], abbreviations: [], adjectives: [] },
+  { names: ['century'], abbreviations: [], adjectives: [] },
+];
+
+function namedPeriod(word: string): Period | undefined {
+  return PERIODS.find(period => [...period.names, ...period.abbreviations, ...period.adjectives]
+    .some(name => sameCategory(word, name)));
+}
+
+interface MeasuredPhrase {
+  quantity: string[];
+  period?: Period;
+}
+
+// Words that end the measured phrase: grouping, comparison, references and the prose that follows.
+const PHRASE_END = new Set(['by', 'across', 'for', 'among', 'between', 'within', 'in', 'on', 'at', 'from', 'to', 'after',
+  'before', 'during', 'over', 'under', 'with', 'without', 'following', 'and', 'or', 'vs', 'versus', 'relative', 'compared',
+  'the', 'a', 'an', 'of', 'when', 'where', 'since', 'see']);
+
+// Printed titles often wrap before a capitalised noun. Break only at a prose or reference opener.
+const CHANGE_PROSE = /^(?:the|this|these|those|each|every|we|our|see|cf|table|figure|note|source|(?:\S+\s+){1,3}(?:are|is|show|shows|describe|describes|indicate|indicates|were|was|represent|represents))\b/i;
+const TITLE_PREFIX = /^\s*Table\s+[A-Za-z]*\d+[A-Za-z]*\s*[:.]?\s*/i;
+const CLAUSE_END = /[.;:!?](?:\s|$)|[,()[\]{}—–]|\s-\s/;
+
+function periodAdjective(word: string): Period | undefined {
+  return PERIODS.find(period => period.adjectives.includes(word.toLowerCase()));
+}
+
+// "Table 6: Change in monthly new warnings by category." measures new warnings per month. Only the first clause of the
+// cited caption counts, starting at "Change in" and stopping at punctuation or grouping words, so later prose and
+// references give no evidence.
+function measuredPhrase(caption: string): MeasuredPhrase | undefined {
+  const title = caption.replace(TITLE_PREFIX, '').split(CLAUSE_END)[0] ?? '';
+  const words = title.match(/[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*/gu) ?? [];
+  if (words.length < 3 || !/^changes?$/i.test(words[0] ?? '') || !/^(?:in|of)$/i.test(words[1] ?? '')) return undefined;
+  const quantity: string[] = [];
+  const periods: Period[] = [];
+  for (let i = 2; i < words.length; i++) {
+    const word = words[i].toLowerCase();
+    const named = word === 'per' ? namedPeriod(words[i + 1] ?? '') : undefined;
+    if (named) {
+      periods.push(named);
+      i++;
+    } else if (PHRASE_END.has(word) || word === 'per') break;
+    else {
+      const adjective = periodAdjective(word);
+      if (adjective) periods.push(adjective);
+      else quantity.push(word);
+    }
+  }
+  return quantity.length > 0 && periods.length <= 1 ? { quantity, period: periods[0] } : undefined;
+}
+
+// The averaging unit the defined change layout reports its means over.
+const AVERAGING_UNIT = 'repository';
+
+// The counted quantity is the caption's measured quantity or its head words; each denominator is one word: the
+// measured period, or the averaging unit once. Scaling, other nouns and any text left over are different units.
+function changeUnitCompatible(unit: string | undefined, caption: string): boolean {
+  if (unit === undefined || unit.trim() === '') return true;
+  const measured = measuredPhrase(caption);
+  if (!measured) return false;
+  const [counted, ...rates] = unit.trim().split(/\s+per\s+|\s*\/\s*/i);
+  if (unit.replace(/[\p{L}\p{N}]+|\//gu, ' ').trim() !== '') return false;
+  const countedWords = categoryWords(counted);
+  const adjectives = countedWords.flatMap(word => periodAdjective(word) ?? []);
+  const numerator = countedWords.filter(word => !periodAdjective(word));
+  const denominators = rates.map(rate => categoryWords(rate));
+  if (numerator.length === 0 || numerator.length > measured.quantity.length
+    || !sameCategory(numerator.join(' '), measured.quantity.slice(-numerator.length).join(' '))) return false;
+  if (denominators.some(words => words.length !== 1)) return false;
+  const periods = denominators.map(([word]) => namedPeriod(word));
+  const averaging = denominators.filter(([word], index) => !periods[index] && sameCategory(word, AVERAGING_UNIT));
+  const known = [...adjectives, ...periods.filter((period): period is Period => period !== undefined)];
+  return known.length + averaging.length === denominators.length + adjectives.length && known.length <= 1
+    && averaging.length <= 1 && known.every(period => period === measured.period);
+}
+
+// Signed changes are read only from their own category's Change cell, so a failure here is final for the page.
+function changeTableVerdict(
+  chart: ChartInput,
+  series: SeriesInput,
+  entries: { value: number; index: number }[],
+  page: PageText,
+  caption: number,
+  region: Set<number>,
+  matches: (value: number, token: NumberToken) => boolean,
+): SeriesMatch | undefined {
+  if (series.values === undefined || ![chart.y?.label, series.name].some(text => /\bchanges?\b/i.test(text ?? ''))) {
+    return undefined;
+  }
+  const lines = [...region].sort((a, b) => a - b);
+  const header = lines.find(line => line > caption && changeHeader(page.lines[line]) !== undefined);
+  if (header === undefined) return undefined;
+  const layout = changeHeader(page.lines[header])!;
+  const captionCells = lines.filter(line => line >= caption && line < header).flatMap(line =>
+    gapCells(page.lines[line]).filter(cell => cell.start < layout.columns[1].start).slice(0, 1).map(cell => cell.text));
+  const captionText = normaliseText(closeLines(captionCells, captionCells.length - 1, CHANGE_PROSE).join('\n'));
+  const rows = lines.filter(line => line > header).flatMap(line => changeRow(page, line, layout) ?? []);
+  const values = entries.map(entry => entry.value);
+  if (!changeUnitCompatible(chart.y?.unit, captionText)) {
+    return { pass: false, reason: 'Chart unit is not the quantity the cited change table counts', unmatched: values };
+  }
+  const unmatched = entries.flatMap(({ value, index }) => {
+    const own = rows.filter(row => sameCategory(row.category, String(chart.x.values[index] ?? '')));
+    return own.length === 1 && matches(value, own[0].change) ? [] : [value];
+  });
+  return unmatched.length === 0 ? { pass: true, tier: 'A', unmatched: [] }
+    : { pass: false, reason: 'Values do not sit in the Change column of their own category rows', unmatched };
 }
 
 function normaliseText(text: string): string {
@@ -596,7 +884,8 @@ export function matchSeries(
     let verdict: SeriesMatch;
 
     if (kind === 'table') {
-      const caption = tableId === undefined ? -1 : page.lines.findIndex(line => captionPattern('table', tableId).test(line));
+      const caption = tableId === undefined ? -1 : page.lines.findIndex((line, index) =>
+        captionPattern('table', tableId).test(line) && !crossReference(page.lines, index));
       if (caption < 0) {
         verdict = fail(`Table ${tableId ?? ref} not found`);
       } else if (scatter) {
@@ -619,7 +908,9 @@ export function matchSeries(
         const column = columns.every(candidates => candidates.length > 0)
           && columns.flat().some(start => columns.every(candidates => candidates.some(token =>
             token.column >= start.column && token.column <= start.column + 12)));
-        if (row || column) verdict = { pass: true, tier: 'A', unmatched: [] };
+        const changes = changeTableVerdict(chart, series, entries, page, caption, region, matches);
+        if (changes) verdict = changes;
+        else if (row || column) verdict = { pass: true, tier: 'A', unmatched: [] };
         else {
           const exchanged = series.values ? exchangedRows(entries, chart.x.values, page, unit, matches) : [];
           if (exchanged.length > 0) verdict = fail('Values are exchanged between labelled table rows', exchanged);
