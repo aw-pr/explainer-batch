@@ -51,8 +51,9 @@ for the pilot this backports.
 - [ ] At least one criterion is a machine-checkable structural test (file exists, no forbidden string, round-trip fidelity, etc.).
 - [ ] The acceptance command (or set of checks) is stated or clearly implied, the verifier should not have to invent its own test surface.
 - [ ] **Seat and command.** Each criterion names the seat that judges it and the command that produces its evidence. Confirm that seat can run the command: network, GUI, writes outside the worktree, waiting on a background batch.
-- [ ] **Baseline run.** Run every acceptance command on the clean base and record red or green beside the criterion. A criterion already red on the base, or one that forbids what the tool does by design, is a card defect.
-- [ ] **Oracle proof.** The contract test fails today at a named assertion and passed a throwaway reference built in a detached scratch worktree that is then removed. Record both on the card's Oracle proof line.
+- [ ] **Baseline run.** Fill in `## Checks` with each command and its expected red or green result on the base. Run strict lint, commit the card with its frozen test and run `autometta card-test REPO CARD`. Inspect any mismatch or unavailable seat. The queue treats the receipt as advisory.
+- [ ] **Oracle proof.** Freeze one case per criterion and testable constraint. Record the failing assertion on the base, its cause and the digest. A larger test, reference implementation, code map or conventions survey needs a named risk on the card first.
+- [ ] Obtain one independent cross-family cold read by default. Record any authorised pairing exception and its rationale.
 
 ## 3. Scope boundaries
 
@@ -108,7 +109,7 @@ The worker does not commit. The orchestrator commits the worker's working-tree c
   Autometta-Verifier: <verifier-identity>"
   ```
 
-  This is the shape `scripts/tick.sh` emits on the autonomous path; the manual recipe in `docs/dispatch-contract.md` step 7 is the reference. All trailer lines go in one `-m` so git parses them as a single block. The `<worker-identity>` and `<verifier-identity>` strings come from the stage's `worker` and `verifier` fields in `state/state.yaml`; `<orchestrator-identity>` is the card's `Orchestrator` metadata line. The summary line comes from the verifier artefact's `headline` field if present, otherwise from the stage card's `# Stage card ... :` title line.
+  This is the shape `scripts/tick.sh` emits on the autonomous path; the manual recipe in `docs/dispatch-contract.md` step 7 is the reference. All trailer lines go in one `-m` so git parses them as a single block. The `<worker-identity>` and `<verifier-identity>` strings come from the stage's `worker` and `verifier` fields in `state/state.yaml`; `<orchestrator-identity>` is the card's `Orchestrator` metadata line. The summary line comes from the stage card's title line.
 
 - [ ] On `overall: FAIL` (or missing / malformed), do NOT commit. Set `stage.status = "verifier_failed"`, clear `current_stage`, and leave the dirty working tree intact for operator inspection.
 - [ ] Backward-compat fallback: if the working tree is clean on a PASS artefact (a worker on an older prompt self-committed), log "no diff to commit, presumably worker self-committed (deprecated path)" and mark the stage `completed` without erroring.
