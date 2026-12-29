@@ -152,6 +152,10 @@ All files listed here must be created or modified. Paths are relative to repo ro
 
 <<list-of-hard-constraints>>
 
+- Use plain `rm` with an explicit path inside the checkout, never inside
+  `sh -c`, `bash -c` or an inline script. Claude Code prompts for a removal
+  it cannot inspect and no rule can allow it.
+
 <!-- For a setting the operator expects to tune after landing, name the setting,
 its acceptance value, operator-approved range and units, and the regression
 command that must still pass. See “Tuning after landing” in docs/dispatch-contract.md. -->
