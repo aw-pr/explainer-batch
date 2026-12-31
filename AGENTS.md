@@ -1,7 +1,9 @@
 # AGENTS.md
 
 Contract for AI coding agents (Claude Code, Codex CLI, any agentic coder)
-working in this repo. User-facing docs live in `README.md`; this file is the
+working in this repo. User-facing docs live in `README.md` (pitch and first
+run) and the guides under `docs/` (`USAGE.md`, `CONFIGURATION.md`,
+`PIPELINE.md`, `EDITORIAL-TOOLS.md`, `DIAGRAMS.md`); this file is the
 canonical source for **provider rules** and the **agent contract**. Claude Code
 also reads `CLAUDE.md` for Claude-specific notes.
 
