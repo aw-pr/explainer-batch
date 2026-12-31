@@ -112,7 +112,17 @@ const wireIssues = (json: unknown): string[] => {
   return out;
 };
 
-const base = (): Json => v2Fixture(CLEAN_FIXTURES[0][0], CLEAN_FIXTURES[0][2]);
+function supportedFixture(name: string, sha: string): Json {
+  const article = v2Fixture(name, sha);
+  if (name === 'clean-demirer-2026-06-17.json') {
+    // The original 30% coincides with the end of a week range. Use the release
+    // percentage actually stated in the prose for unrelated style controls.
+    article.top_block.pills[1] = { lead: '20%', text: 'increase in releases with sync agents' };
+  }
+  return article;
+}
+
+const base = (): Json => supportedFixture(CLEAN_FIXTURES[0][0], CLEAN_FIXTURES[0][2]);
 const PLAIN = 'sections[1].paragraphs[0]';
 const INLINE = 'sections[0].paragraphs[0]';
 const appendPlain = (s: string) => (j: Json) => { j.sections[1].paragraphs[0] += s; };
@@ -162,9 +172,21 @@ const GOOD: Array<[string, (j: Json) => void]> = [
   }],
 ];
 
-test(`${CARD}: clean v2 fixtures trip no check and validate`, () => {
+test(`${CARD}: a week range cannot support a percentage claim`, () => {
+  const [name, , sha] = CLEAN_FIXTURES[0];
+  const original = v2Fixture(name, sha);
+  assert.equal(original.top_block.pills[1].lead, '30%');
+  const issues = lint(original);
+  assert.equal(issues.length, 1);
+  assert.equal(issues[0].check, 'number-not-in-body');
+  assert.equal(issues[0].path, 'top_block.pills[1].lead');
+  assert.match(issues[0].message, /30%/);
+  assert.deepEqual(wireIssues(original), [`style (number-not-in-body) at top_block.pills[1].lead: ${issues[0].message}`]);
+});
+
+test(`${CARD}: supported v2 fixtures trip no check and validate`, () => {
   for (const [name, , sha] of CLEAN_FIXTURES) {
-    const j = v2Fixture(name, sha);
+    const j = supportedFixture(name, sha);
     assert.deepEqual(lint(j), [], `${CARD}: clean v2 fixture ${name} tripped the style lint`);
     assert.deepEqual(wireIssues(j), [], `${CARD}: clean v2 fixture ${name} failed validation`);
   }

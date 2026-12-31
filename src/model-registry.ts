@@ -13,10 +13,27 @@ export interface ModelRow {
   pdf?: boolean;
 }
 
+/** USD per million tokens. A batch rate absent for a cache category leaves that category unpriced on batch-api. */
 export interface PriceRow {
   inPer1M: number;
   outPer1M: number;
   cachedInPer1M?: number;
+  cacheWrite5mPer1M?: number;
+  cacheWrite1hPer1M?: number;
+  cacheWrite30mPer1M?: number;
+  cacheWrite12hPer1M?: number;
+  batchInPer1M?: number;
+  batchOutPer1M?: number;
+  batchCachedInPer1M?: number;
+  batchCacheWrite5mPer1M?: number;
+  batchCacheWrite1hPer1M?: number;
+  batchCacheWrite30mPer1M?: number;
+  batchCacheWrite12hPer1M?: number;
+  /** Rates hold through this many raw input tokens inclusive; above it the call is unpriced. */
+  maxInputTokens?: number;
+  /** Where and when the rates were read, for audit. */
+  source?: string;
+  pricedOn?: string;
   introInPer1M?: number;
   introOutPer1M?: number;
   introUntil?: string;
@@ -40,6 +57,37 @@ export interface PriceStatus {
 }
 
 const PROVIDERS: readonly ProviderId[] = ['claude', 'openai', 'gemini'];
+
+/**
+ * Offline rows read from the providers' pricing pages. They supersede the
+ * generated snapshot and MCP_MODEL_REGISTRY rows for the same id; config/models.json and
+ * EXPLAINER_MODEL_REGISTRY rows still replace them whole.
+ */
+export const DEFAULT_PRICE_ROWS: Readonly<Record<string, Readonly<PriceRow>>> = Object.freeze({
+  'gpt-6.3-astra': Object.freeze({
+    inPer1M: 8, outPer1M: 40, cachedInPer1M: 0.4, cacheWrite30mPer1M: 10, cacheWrite12hPer1M: 20,
+    batchInPer1M: 4, batchOutPer1M: 20, batchCachedInPer1M: 0.2, batchCacheWrite30mPer1M: 5, batchCacheWrite12hPer1M: 10,
+    maxInputTokens: 272000,
+    source: 'https://developers.openai.com/api/docs/pricing/', pricedOn: '2026-12-16', verified: true,
+  }),
+  'claude-opus-5-5': Object.freeze({
+    inPer1M: 4, outPer1M: 20, cachedInPer1M: 0.2, cacheWrite5mPer1M: 5, cacheWrite1hPer1M: 8,
+    batchInPer1M: 2, batchOutPer1M: 10, batchCachedInPer1M: 0.1, batchCacheWrite5mPer1M: 2.5, batchCacheWrite1hPer1M: 4,
+    source: 'https://platform.claude.com/docs/en/about-claude/pricing', pricedOn: '2026-12-16', verified: true,
+  }),
+});
+
+const DEFAULT_PRICE_OWNERS: Readonly<Record<string, ProviderId>> = Object.freeze({
+  'gpt-6.3-astra': 'openai',
+  'claude-opus-5-5': 'claude',
+});
+
+/** The provider that owns a model, for pricing checks; null when neither the registry nor the offline rows say. */
+export function pricedModelOwner(reg: ModelRegistry, id: string): ProviderId | null {
+  if (Object.hasOwn(reg.models, id)) return reg.models[id].provider;
+  return Object.hasOwn(DEFAULT_PRICE_OWNERS, id) ? DEFAULT_PRICE_OWNERS[id] : null;
+}
+
 const DEFAULT_ROOT = path.join(__dirname, '..');
 
 type StageProfile = { alias: string } | { id: string } | null;
@@ -174,6 +222,7 @@ export function loadModelRegistry(opts: { env?: Record<string, string | undefine
   const reg: Omit<ModelRegistry, 'digest'> = { tiers: {}, localStages: {}, models: {}, pricing: {} };
   if (snapshot) mergeLayer(reg, snapshot, 'Model snapshot', false);
   if (fleetPath) mergeLayer(reg, readLayer(fleetPath, 'MCP_MODEL_REGISTRY file', 'REGISTRY_NOT_FOUND')!, 'MCP_MODEL_REGISTRY file', false);
+  for (const [id, row] of Object.entries(DEFAULT_PRICE_ROWS)) reg.pricing[id] = { ...row };
   const local = readLayer(path.join(root, 'config', 'models.json'), 'Local config/models.json', null);
   if (local) mergeLayer(reg, local, 'Local config/models.json', true);
   if (explicitPath) {

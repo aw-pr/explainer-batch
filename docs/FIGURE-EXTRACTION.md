@@ -293,6 +293,156 @@ With recreation enabled and no pinned target, the picked figure may then
 be a diagram with no data to recover, which correctly falls back to the
 clip. Pin the figure with `recreate: Figure N` when you want specific data.
 
+## Chart evidence sweep (report-only)
+
+`scripts/chart-gate-sweep.ts` reports whether the charts in saved v2
+articles can be traced to their source PDFs. It changes nothing: it never
+edits, re-saves or drops a chart, writes no state, fetches no URL and does
+not gate any save. Its findings are evidence for a later decision, not an
+enforcement step.
+
+```sh
+TS_NODE_TRANSPILE_ONLY=1 npx ts-node scripts/chart-gate-sweep.ts \
+  --articles <dir of *_explainer.json> --pdf-dir <dir of source PDFs>
+```
+
+Both flags are required; there is no default directory. The sweep reads
+the `*_explainer.json` files directly inside `--articles` (no recursion,
+other files ignored) and validates each as a stored v2 article. One
+malformed or symlinked article refuses the whole run with exit 1 and no
+JSON on stdout; bad arguments exit 2. A chart's PDF is
+`metadata.source.ref` only when the source is `pdf`, the ref is a bare
+basename ending `.pdf`, and it resolves (after symlinks) to a regular file
+inside `--pdf-dir`. Page text comes from `pdftotext` through
+`src/page-text.ts`; nothing else is read.
+
+Stdout is one JSON array, ordered by article file name and then chart
+index, with one row per chart: `file` (basename), `index`, `verdict`,
+`hits` (structural rule ids) and `series` (the per-series `matchSeries`
+results, in series order). No absolute path or paper text is printed.
+Articles with no charts give no rows. Findings exit 0.
+
+| Verdict | Meaning |
+|---|---|
+| `rejected` | `rejectRules` found a structural hit; the series are not compared (`series` is empty). |
+| `matched` | Every series matched on a page with a usable text layer. |
+| `mismatch` | At least one series failed against a usable text layer. |
+| `unavailable` | No usable evidence: no source, a URL source, an unsafe or missing PDF, an absent or unusable text layer, or a series kind the matcher cannot check (`supplied`, `legacy`). |
+
+A mismatch on one series outranks a series without evidence, so such a
+chart is `mismatch`. A series that passes only on a page whose text layer
+is unusable leaves the chart `unavailable`, so a weak source never
+appears to support a chart.
+
+Limitations:
+
+- `matched` means the numbers are printed where the series cites them,
+  not that the chart is a faithful or useful reading of the paper.
+- A series that passes at tier B (`series[i].tier === "B"`) only found its
+  values somewhere in the table region, not on their labelled rows or
+  column. Review those by hand; tier B can still accept a relabelling the
+  exchanged-row check does not catch.
+- `mismatch` can be a matcher false negative (unusual table layout, a
+  value printed in another form) as well as a wrong chart.
+- `unavailable` says nothing either way about the chart.
+
+The sweep examines every saved chart regardless of size, so it reports
+charts below the production minimum. It neither applies nor changes
+`MIN_CHART_POINTS`: saves still drop any chart with fewer than six points
+(`dropThinCharts` in `src/output.ts`), and the historical tier B rule
+(three or more values, each with three or more significant digits) is
+unchanged.
+
+## Offline draft replay (report-only)
+
+`scripts/offline-replay.ts` rehearses a directory of stored v2 drafts
+against their local PDFs in one read-only pass. It combines the chart
+evidence sweep, the local figure capture and the unsupported-quantity
+lint, and reports every draft, including drafts with no charts.
+
+```sh
+node -r ts-node/register scripts/offline-replay.ts \
+  --articles <dir of *_explainer.json> --pdf-dir <dir of source PDFs>
+```
+
+Arguments, article discovery and validation are the sweep's: both flags
+are required, environment defaults (`EXPLAINER_OUTPUT_DIR`,
+`EXPLAINER_INPUT_DIR`) are never used, only flat `*_explainer.json` files
+are read, and the PDF must pass the sweep's bare-basename, inside
+`--pdf-dir` rule. Bad arguments exit 2, a malformed or symlinked article
+exits 1, and both leave stdout empty. Findings exit 0.
+
+Stdout is one JSON array ordered by article file name, with one object
+per draft holding exactly these keys:
+
+| Key | Contents |
+|---|---|
+| `file` | Article basename. |
+| `charts` | The draft's complete sweep rows, unchanged and in chart order (`[]` for a chartless draft). |
+| `figure` | `{status: "available", label, page, sha256}` when `captureLocalFigure` finds the requested figure in the safe source PDF; `sha256` is the lowercase hex digest of the captured bytes. Otherwise only `{status: "unavailable"}`. |
+| `blockers` | The current `number-not-in-body` issues from `lintStyle`, in lint order, each with `check`, `path` and `message`. |
+
+The output holds no absolute path, paper text or image bytes, and two runs
+over the same inputs print the same report.
+
+Limitations:
+
+- Nothing is saved: no article, sidecar, state, staging or mirror write.
+  The only disk use is the capture tools' self-cleaning temporary scratch.
+- Capture is the deterministic local path only (single embedded image,
+  then a bounded vector region). There is no vision fallback, so
+  `unavailable` can mean a figure a full save would still find. A source
+  that is missing, a URL or unsafe is not captured at all.
+- The figure entry reflects a fresh capture, not the draft's stored
+  `lead_figure` or `quality` metadata, which may be stale.
+- `blockers` covers only unsupported headline and pill quantities.
+  Dashes, spelling and banned wording are not reported, and an empty list
+  does not mean the draft passes every save check.
+- The sweep's chart limitations above apply unchanged.
+
+## Visual review sheet (advisory-only)
+
+`scripts/visual-review.ts` lets an editor compare one stored v2 draft's
+lead-image request with the real pages of its source PDF, then decide by
+hand whether to keep any lead image. It prints one static HTML page to
+stdout. Redirect it to a fresh local file and open that file yourself:
+
+```sh
+node -r ts-node/register scripts/visual-review.ts \
+  --article <draft_explainer.json> --pdf <source.pdf> > /tmp/visual-review.html
+```
+
+Both flags are required, and environment defaults are never used. The
+PDF given by `--pdf` is always the one used, even when the draft's
+`metadata.source` names another. The article must pass `ExplainerV2`
+validation. Bad arguments exit 2, and an unreadable or invalid article or
+a PDF that Poppler cannot read exits 1. Both leave stdout empty. Use a new
+output file rather than overwriting a draft or anything you want to keep.
+
+Requires Poppler (`pdftotext` for the caption index, `pdftoppm` for
+previews; see Dependencies).
+
+The sheet shows:
+
+- the draft's hero headline;
+- the requested figure label and the draft's `why`, or "Requested figure:
+  none";
+- "Generated charts: N" with each chart title, as competing visuals;
+- every `Figure` caption from `buildCaptionIndex`, each in its own block
+  with its full caption text, its page number and a full-page 900 px PNG
+  preview of that page from `renderPdfPage`, embedded as a base64 data
+  URL. The figure that the draft requests is marked;
+- one "Keep ..." option per figure, plus "Keep none".
+
+Interpretation is advisory-only. The sheet saves no choice and never picks
+a figure automatically. It also writes no article, sidecar, state, staging
+or mirror. The previews are whole pages, not crops, so check that the
+captioned figure is the visual you mean. The only disk use is a
+self-cleaning temporary directory for the page renders. The page is
+self-contained: no scripts, forms, links or external resources, all draft
+and caption text is HTML-escaped, and it holds no local paths. It calls no
+model and does not use the network.
+
 ## Dependencies
 
 - **poppler** (`pdftoppm`, `pdfinfo`, plus `pdftotext`, `pdfimages` and

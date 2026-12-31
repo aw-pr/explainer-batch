@@ -352,6 +352,7 @@ test('replay after persist failure retains receipts and exact digests without fu
   let repairCalls = 0;
   const store = checkpoints();
   const ctx = context({
+    stamp: { expectedDate: '2026-10-20' },
     checkpoints: store,
     repair: async () => { repairCalls++; return { ...receipt(article()), stage: 'repair' }; },
   });
@@ -451,11 +452,85 @@ test('style lint reads v2 pills, list bodies, tables and takeaways', () => {
   ], { citationKnown: true }), /date_created|slug|metadata|publication_date|references|charts\[/i);
 });
 
+test('quantity claims bind sign, unit and comparator to one evidence occurrence', () => {
+  const unsupported = (claim: string, evidence: string, table?: string[][]): string[] => {
+    const wire = article();
+    wire.hero.headline = claim;
+    wire.sections[0].paragraphs = [evidence];
+    wire.sections[1].paragraphs = ['Planning is separate.'];
+    if (table) wire.sections[1].table = { caption: 'Results', columns: ['Case', 'Value'], rows: table, source: null };
+    return lintStyle(wire).filter(i => i.check === 'number-not-in-body').map(i => i.message);
+  };
+  assert.deepEqual(unsupported('Ranges of 16-64% hold for GPT-4', 'Ranges of 16-64% hold for GPT-4.'), []);
+  assert.deepEqual(unsupported('Gain was 20%', 'Gain was 20% vs Beta.'), []);
+  assert.deepEqual(unsupported('Coverage fell 20%', 'Coverage changed by -20%.'), []);
+  assert.deepEqual(unsupported('Latency was 20 seconds', 'Latency was 20 s.'), []);
+  assert.deepEqual(unsupported('It served 2,400 users', 'Users', [['A', '2400']]), []);
+  assert.deepEqual(unsupported('Gain was 20% vs alpha.', 'Gain was 20% vs Alpha.'), []);
+  assert.equal(unsupported('Change was +20%', 'Change was 20%.').length, 1);
+  assert.equal(unsupported('Gain was 20% vs Alpha', 'Gain was 20%.').length, 1);
+  assert.equal(unsupported('Latency was 20 ms', 'Time', [['A', '20']]).length, 1);
+  const [message, ...rest] = unsupported('From 3 ms to 4% across 5 runs', 'We ran 5 runs.');
+  assert.deepEqual(rest, []);
+  assert.match(message, /^Unsupported quantity: 3 ms; 4%\. /);
+  assert.match(message, /\bRemove the unsupported claim\b/);
+  assert.match(message, /Keep the body unchanged/);
+  assert.doesNotMatch(message, /Change this text to a number/i);
+});
+
+test('"N% more" supports +N% only without a preceding minus, and only a standalone Fortune 100 is a name', () => {
+  const unsupported = (claim: string, evidence: string): string[] => {
+    const wire = article();
+    wire.hero.headline = claim;
+    wire.sections[0].paragraphs = [evidence];
+    wire.sections[1].paragraphs = ['Planning is separate.'];
+    return lintStyle(wire).filter(i => i.check === 'number-not-in-body').map(i => i.message);
+  };
+  assert.deepEqual(unsupported('Gain +20%', 'Teams did 20 percent more work.'), []);
+  assert.deepEqual(unsupported('Gain +20%', 'Teams did <b>20%</b> more work.'), []);
+  for (const evidence of ['Teams did − 20% more work.', 'Q2−20% more work.', 'Teams did not  20% more work.']) {
+    assert.equal(unsupported('Gain +20%', evidence).length, 1, evidence);
+  }
+  for (const claim of ['Fortune 100th firm', 'Fortune 100abc firm']) {
+    assert.match(unsupported(claim, 'Large firms participated.')[0] ?? '', /Unsupported quantity: 100\. /, claim);
+  }
+  assert.deepEqual(unsupported('Fortune 100, ranked', 'Large firms participated.'), []);
+});
+
+test('pill text quantities need matching body evidence', () => {
+  const wire = article();
+  wire.top_block = { kind: 'pills', pills: [{ lead: 'Audit', text: 'Took 91 ms' }, { lead: 'Policy', text: 'Limits execution' }] };
+  wire.sections[0].paragraphs = ['Audit took 90 ms.'];
+  const issues = lintStyle(wire).filter(i => i.check === 'number-not-in-body');
+  assert.deepEqual(issues.map(i => i.path), ['top_block.pills[0].text']);
+  wire.sections[0].paragraphs = ['Audit took 91 ms.'];
+  assert.equal(lintStyle(wire).some(i => i.check === 'number-not-in-body'), false);
+});
+
+test('a leading-only percent vs pair shares % through closing quotes, brackets and tags', () => {
+  const unsupported = (claim: string, evidence: string): string[] => {
+    const wire = article();
+    wire.hero.headline = claim;
+    wire.sections[0].paragraphs = [evidence];
+    wire.sections[1].paragraphs = ['Planning is separate.'];
+    return lintStyle(wire).filter(i => i.check === 'number-not-in-body').map(i => i.message);
+  };
+  for (const evidence of ['The report says “10% vs 33.”', 'The result was (10% vs 33).', 'Rates [10% vs 33.]',
+    'The report says “10% vs 33”.', 'Rates were <em>10% vs 33</em>.', 'Rates were 10% vs 33&rdquo;.']) {
+    assert.deepEqual(unsupported('33%', evidence), [], evidence);
+    assert.deepEqual(unsupported('10% vs 33%', evidence), [], evidence);
+    assert.match(unsupported('33 cases', evidence)[0] ?? '', /^Unsupported quantity: 33\. /, evidence);
+  }
+  for (const evidence of ['Rates were 10% vs 33" wide.', 'Rates were (10% vs 33 ms).']) {
+    assert.equal(unsupported('33%', evidence).length, 1, evidence);
+  }
+});
+
 test('destination copy failures preserve atomic output and review copies are skipped', async () => {
   const staging = path.join(temporary, 'website', 'explainers-new');
   fs.rmSync(staging, { recursive: true, force: true });
   fs.writeFileSync(staging, 'Block staging directory creation');
-  const saved = await finalizeResult('copy-failure', receipt(article()), context());
+  const saved = await finalizeResult('copy-failure', receipt(article()), context({ stamp: { expectedDate: '2026-10-21' } }));
   assert.equal(saved.status, 'succeeded');
   if (saved.status === 'errored') return;
   assert.deepEqual(saved.destinations, { output: 'written', staging: 'failed', mirror: 'written' });

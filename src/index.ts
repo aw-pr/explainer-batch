@@ -1,14 +1,16 @@
-import { loadDotEnv } from './env';
+import { loadDotEnv, loadedDotEnvSources } from './env';
 import { preprocessInputs } from './preprocess';
-import { submitBatch, pollAndRetrieve, printStatus, runSync } from './batch';
+import { submitBatch, pollAndRetrieve, printStatus, printAuxiliaryCosts, runSync } from './batch';
 import { getProviderFromArgs, isProviderName, parseOpenAIAuthMode, type ProviderName } from './providers';
 import { resolveFigureDataModel, resolveVisionModel, resolveVisionVerifyModel } from './model-config';
 import { resolveVisionProvider, visionAuthAvailable } from './vision';
+import { admitSubscriptionSync, installSubscriptionPolicy } from './sync-policy';
+import { retryFailedPdfs } from './retry';
 
 // Fill-only: never overrides a real shell export or an op-fetch injection.
 loadDotEnv();
 
-const COMMANDS = ['process', 'submit', 'poll', 'status'] as const;
+const COMMANDS = ['process', 'submit', 'poll', 'status', 'retry'] as const;
 type Command = typeof COMMANDS[number];
 
 function usage(): void {
@@ -19,11 +21,25 @@ Usage: npm run <command> [batch-id] [--provider claude|openai] [--sync]
   submit           Preprocess PDFs → submit batch only (returns batch ID, exits)
   poll [id]        Poll latest pending batch (or specific id) and save results when done
   status           Print status of all batches from state.json
+  retry SYNC_ID    Retry only the failed local PDFs of one ended subscription sync run, once,
+                   on the same subscription route. Needs an explicit --provider.
 
 Options:
   --provider claude|openai    Select provider (default: claude)
-  --sync                      Synchronous mode. Claude: uses max-plan credits (CLAUDE_CODE_OAUTH_TOKEN).
-                              OpenAI: uses API key or codex auth.
+  --sync                      Synchronous mode, subscriptions only ("process" only). Never uses an API key.
+                              Claude: CLAUDE_CODE_OAUTH_TOKEN, with no ANTHROPIC_API_KEY set.
+                              OpenAI: Codex ChatGPT login (codex login), with no OPENAI_API_KEY set
+                              in the shell, .env, .env.local or the Codex auth file.
+                              Repair, optional OpenAI lanes and figure vision stay on the subscription.
+
+Examples:
+  npm run process -- --provider openai --sync      OpenAI sync on the Codex ChatGPT login
+  PROVIDER=claude EXTRA_ARGS=--sync SESSION_NAME=explainer-claude-sync npm run process:secure:tmux
+                                                   Claude sync on OAuth (secure route)
+  npm run process -- --provider openai             OpenAI API batch (OPENAI_API_KEY)
+  npm run process -- --provider claude             Claude API batch (ANTHROPIC_API_KEY)
+  npm run retry -- --provider openai sync_openai_1765800000000
+                                                   Retry that run's failed local PDFs on the Codex login
 `);
 }
 
@@ -37,7 +53,44 @@ function parseCommandArgs(command: Command): { provider: ProviderName; batchId?:
   return { provider, batchId, providerExplicit, syncMode };
 }
 
+function parseRetryArgs(): { provider: ProviderName; parentId: string } {
+  const args = process.argv.slice(3);
+  const flag = args.indexOf('--provider');
+  const raw = flag >= 0 ? args[flag + 1]?.toLowerCase() : undefined;
+  const rest = args.filter((_, index) => index !== flag && index !== flag + 1);
+  if (flag < 0 || args.lastIndexOf('--provider') !== flag || !raw || !isProviderName(raw)
+    || rest.length !== 1 || rest[0].startsWith('-')) {
+    throw new Error('Usage: npm run retry -- --provider claude|openai SYNC_ID (an explicit provider and exactly one sync run id).');
+  }
+  return { provider: raw, parentId: rest[0] };
+}
+
+function resolveVisionModels(): void {
+  if (visionAuthAvailable()) {
+    const visionProvider = resolveVisionProvider();
+    resolveVisionModel(visionProvider);
+    resolveVisionVerifyModel(visionProvider);
+    resolveFigureDataModel(visionProvider);
+  }
+}
+
+async function retry(): Promise<void> {
+  const { provider, parentId } = parseRetryArgs();
+  installSubscriptionPolicy(admitSubscriptionSync(provider, process.env, loadedDotEnvSources()));
+  resolveVisionModels();
+  console.log('\n── Retry failed PDFs ────────────────────────────');
+  const syncId = await retryFailedPdfs(provider, parentId);
+  console.log(`\nRetry run ID: ${syncId} (retryOf ${parentId})`);
+}
+
 function assertProviderAuth(provider: ProviderName, command: Command, syncMode: boolean): void {
+  if (syncMode && command === 'submit') {
+    throw new Error('--sync is only supported with "process". Use "process --sync" for synchronous execution.');
+  }
+  if (syncMode && command === 'process') {
+    installSubscriptionPolicy(admitSubscriptionSync(provider, process.env, loadedDotEnvSources()));
+    return;
+  }
   if (provider === 'claude') {
     const hasApiKey = Boolean(process.env.ANTHROPIC_API_KEY);
     const hasCliToken = Boolean(process.env.CLAUDE_CODE_OAUTH_TOKEN);
@@ -53,14 +106,6 @@ function assertProviderAuth(provider: ProviderName, command: Command, syncMode: 
         'Add --sync to use max-plan mode (CLAUDE_CODE_OAUTH_TOKEN) instead.'
       );
     }
-    if (syncMode) {
-      if (!hasCliToken) {
-        throw new Error('Claude sync mode requires CLAUDE_CODE_OAUTH_TOKEN. Use batch mode for ANTHROPIC_API_KEY.');
-      }
-      if (hasApiKey) {
-        throw new Error('Claude sync mode received both CLAUDE_CODE_OAUTH_TOKEN and ANTHROPIC_API_KEY. Run via process:secure:tmux or unset ANTHROPIC_API_KEY.');
-      }
-    }
   }
   if (provider === 'openai') {
     const mode = parseOpenAIAuthMode();
@@ -70,9 +115,6 @@ function assertProviderAuth(provider: ProviderName, command: Command, syncMode: 
     if (mode === 'codex_cli' && !syncMode) {
       throw new Error('OpenAI batch API requires OPENAI_API_KEY. Add --sync to use codex CLI sync mode instead.');
     }
-  }
-  if (command === 'submit' && syncMode) {
-    throw new Error('--sync is only supported with "process". Use "process --sync" for synchronous execution.');
   }
 }
 
@@ -84,21 +126,23 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
+  if (command === 'retry') {
+    await retry();
+    return;
+  }
+
   const parsed = parseCommandArgs(command);
 
   if (command === 'status') {
-    printStatus(parsed.providerExplicit ? parsed.provider : undefined);
+    const providerFilter = parsed.providerExplicit ? parsed.provider : undefined;
+    printStatus(providerFilter);
+    printAuxiliaryCosts(providerFilter);
     return;
   }
 
   assertProviderAuth(parsed.provider, command, parsed.syncMode);
 
-  if (visionAuthAvailable()) {
-    const visionProvider = resolveVisionProvider();
-    resolveVisionModel(visionProvider);
-    resolveVisionVerifyModel(visionProvider);
-    resolveFigureDataModel(visionProvider);
-  }
+  resolveVisionModels();
 
   if (command === 'poll') {
     console.log('\n── Poll ─────────────────────────────────────────');

@@ -4,6 +4,12 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { structuredOutputEnabled } from './wire-schema';
+import { anthropicUsage, responsesUsage, returnedModelId } from './batch-usage';
+import type { TokenUsage } from './llm-contract';
+import {
+  activeSubscriptionPolicy, codexLoginState, isolatedCodexHome, subscriptionChildEnv, withoutPaidCredentials,
+  type SubscriptionPolicy,
+} from './sync-policy';
 
 export const PROVIDER_NAMES = ['claude', 'openai'] as const;
 export type ProviderName = (typeof PROVIDER_NAMES)[number];
@@ -46,10 +52,11 @@ export interface ProviderBatchStatus {
   };
 }
 
+/** A null count was not reported; zero means the provider reported zero. */
 export interface ProviderMessageResponse {
   text: string;
-  inputTokens: number;
-  outputTokens: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
 }
 
 export interface ClaudeBatchResultItem {
@@ -58,6 +65,10 @@ export interface ClaudeBatchResultItem {
   text?: string;
   inputTokens?: number;
   outputTokens?: number;
+  /** On a succeeded item: the nonblank model id the result reported, else null. */
+  returnedModel?: string | null;
+  /** On a succeeded item: disjoint reported usage, cache activity included. */
+  usage?: TokenUsage;
   error?: string;
 }
 
@@ -65,8 +76,13 @@ export interface OpenAIBatchResultItem {
   customId: string;
   type: 'succeeded' | 'errored';
   text?: string;
-  inputTokens?: number;
-  outputTokens?: number;
+  /** Present on every returned body, including an errored incomplete one; absent when nothing returned. */
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  /** On a succeeded item: the nonblank model id the body reported, else null. */
+  returnedModel?: string | null;
+  /** On a succeeded item: disjoint reported usage, cache activity included. */
+  usage?: TokenUsage;
   error?: string;
 }
 
@@ -116,6 +132,9 @@ function hasCodexChatGPTAuth(): boolean {
 // ESM-only package in a CommonJS repo — opaque import keeps TS emitter from rewriting it
 const agentSdkImport = new Function('m', 'return import(m)') as (m: string) => Promise<{ query: ClaudeAgentQuery }>;
 
+/** Loader for the Agent SDK; replaceable so offline tests can observe the child options. */
+export const claudeAgentSdk = { load: agentSdkImport };
+
 type ClaudeSdkUserMessage = {
   type: 'user';
   message: { role: 'user'; content: Anthropic.MessageParam['content'] };
@@ -161,11 +180,13 @@ const EMIT_INSTRUCTION = `\n\nReturn the explainer by calling the ${FORCED_TOOL_
 function toolOutputParams(
   model: string,
   system: string,
-  jsonSchema: Record<string, unknown> | undefined
+  jsonSchema: Record<string, unknown> | undefined,
+  thinking = false,
 ): { system: string; tools?: unknown[]; tool_choice?: unknown } {
   if (!jsonSchema || !structuredOutputEnabled()) return { system };
   const tools = [{ name: FORCED_TOOL_NAME, description: 'Emit the explainer as JSON.', input_schema: jsonSchema }];
-  if (acceptsForcedToolChoice(model)) {
+  // Extended thinking accepts only `auto` or `none` tool choice.
+  if (!thinking && acceptsForcedToolChoice(model)) {
     return { system, tools, tool_choice: { type: 'tool', name: FORCED_TOOL_NAME } };
   }
   return { system: system + EMIT_INSTRUCTION, tools, tool_choice: { type: 'auto' } };
@@ -205,9 +226,10 @@ export class ClaudeProvider {
     return this.client;
   }
 
-  async createBatch(requests: Array<{ customId: string; model: string; maxTokens: number; system: string; content: Anthropic.MessageParam['content']; jsonSchema?: Record<string, unknown> }>): Promise<{ id: string; status: string }> {
+  /** `effort` turns on adaptive thinking at that output effort; omitted, the request carries neither control. */
+  async createBatch(requests: Array<{ customId: string; model: string; maxTokens: number; system: string; content: Anthropic.MessageParam['content']; jsonSchema?: Record<string, unknown>; effort?: 'high' }>): Promise<{ id: string; status: string }> {
     const payload = requests.map(req => {
-      const { system, ...toolParams } = toolOutputParams(req.model, req.system, req.jsonSchema);
+      const { system, ...toolParams } = toolOutputParams(req.model, req.system, req.jsonSchema, req.effort !== undefined);
       return {
         custom_id: req.customId,
         params: {
@@ -216,6 +238,9 @@ export class ClaudeProvider {
           system: [{ type: 'text' as const, text: system, cache_control: { type: 'ephemeral' } }] as never,
           messages: [{ role: 'user' as const, content: req.content }],
           ...toolParams,
+          ...(req.effort !== undefined
+            ? { thinking: { type: 'adaptive' as const }, output_config: { effort: req.effort } }
+            : {}),
         },
       };
     });
@@ -260,8 +285,10 @@ export class ClaudeProvider {
         customId: item.custom_id,
         type: 'succeeded',
         text,
-        inputTokens: message.usage.input_tokens,
-        outputTokens: message.usage.output_tokens,
+        inputTokens: message.usage?.input_tokens,
+        outputTokens: message.usage?.output_tokens,
+        returnedModel: returnedModelId(message.model),
+        usage: anthropicUsage(message.usage),
       };
     }
   }
@@ -316,7 +343,9 @@ export class ClaudeProvider {
     // one-shot synthesis and could exhaust maxTurns on large PDFs, which
     // surfaced as `error_max_turns`. Inlining mirrors the proven API path
     // (buildClaudeRequestContent), so PDFs and URLs are handled identically.
-    const mod = await agentSdkImport('@anthropic-ai/claude-agent-sdk');
+    const policy = activeSubscriptionPolicy();
+    const env = policy ? subscriptionChildEnv(policy, 'claude') : withoutPaidCredentials();
+    const mod = await claudeAgentSdk.load('@anthropic-ai/claude-agent-sdk');
     async function* singleTurn(): AsyncIterable<ClaudeSdkUserMessage> {
       yield { type: 'user', message: { role: 'user', content }, parent_tool_use_id: null };
     }
@@ -329,6 +358,7 @@ export class ClaudeProvider {
         permissionMode: 'bypassPermissions',
         maxTurns: 1,
         settingSources: [],
+        env,
       },
     });
 
@@ -363,6 +393,7 @@ export type OpenAIAuthMode = 'api_key' | 'codex_cli' | 'none';
 interface ResponseUsage {
   input_tokens?: number;
   output_tokens?: number;
+  input_tokens_details?: unknown;
 }
 
 interface ResponsesOutputItem {
@@ -370,6 +401,7 @@ interface ResponsesOutputItem {
 }
 
 interface ResponsesBody {
+  model?: unknown;
   status?: string;
   incomplete_details?: { reason?: string | null };
   output_text?: string;
@@ -379,6 +411,10 @@ interface ResponsesBody {
 
 export function openAIJsonSchemaFormat(schema: Record<string, unknown>) {
   return { type: 'json_schema' as const, name: 'explainer' as const, strict: true as const, schema };
+}
+
+function reportedCount(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null;
 }
 
 function assertOpenAIResponseComplete(body: ResponsesBody): void {
@@ -392,13 +428,22 @@ export class OpenAIProvider {
   readonly name: ProviderName = 'openai';
   private readonly baseUrl: string;
   private readonly apiKey: string | null;
+  private readonly policyActive: boolean;
+  private readonly subscription: SubscriptionPolicy | null;
 
   constructor(baseUrl = 'https://api.openai.com/v1') {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
-    this.apiKey = parseOpenAIApiKey();
+    const policy = activeSubscriptionPolicy();
+    this.policyActive = policy !== null;
+    this.subscription = policy?.bindings.openai ? policy : null;
+    this.apiKey = policy ? null : parseOpenAIApiKey();
   }
 
   authMode(): OpenAIAuthMode {
+    if (this.subscription) {
+      return codexLoginState(this.subscription.codexAuthFile!) === 'chatgpt' ? 'codex_cli' : 'none';
+    }
+    if (this.policyActive) return 'none';
     if (this.apiKey) return 'api_key';
     if (hasCodexChatGPTAuth()) return 'codex_cli';
     return 'none';
@@ -556,10 +601,13 @@ export class OpenAIProvider {
         try {
           assertOpenAIResponseComplete(body);
         } catch (error) {
+          // An incomplete body was still billed, so its reported counts travel with the failure.
           yield {
             customId: row.custom_id,
             type: 'errored',
             error: error instanceof Error ? error.message : String(error),
+            inputTokens: reportedCount(body.usage?.input_tokens),
+            outputTokens: reportedCount(body.usage?.output_tokens),
           };
           continue;
         }
@@ -569,8 +617,10 @@ export class OpenAIProvider {
           customId: row.custom_id,
           type: 'succeeded',
           text,
-          inputTokens: Number(body.usage?.input_tokens ?? 0),
-          outputTokens: Number(body.usage?.output_tokens ?? 0),
+          inputTokens: reportedCount(body.usage?.input_tokens),
+          outputTokens: reportedCount(body.usage?.output_tokens),
+          returnedModel: returnedModelId(body.model),
+          usage: responsesUsage(body.usage),
         };
       }
     }
@@ -607,17 +657,19 @@ export class OpenAIProvider {
       assertOpenAIResponseComplete(body);
       return {
         text: extractOutputText(body),
-        inputTokens: Number(body.usage?.input_tokens ?? 0),
-        outputTokens: Number(body.usage?.output_tokens ?? 0),
+        inputTokens: reportedCount(body.usage?.input_tokens),
+        outputTokens: reportedCount(body.usage?.output_tokens),
       };
     }
 
     if (this.authMode() !== 'codex_cli') {
-      throw new Error('OpenAI auth not configured. Configure OPENAI_API_KEY or login with codex chatgpt auth.');
+      throw new Error(this.policyActive
+        ? 'The Codex ChatGPT login is no longer valid; subscription sync stops rather than using an API key. Run `codex login` and retry.'
+        : 'OpenAI auth not configured. Configure OPENAI_API_KEY or login with codex chatgpt auth.');
     }
 
     const prompt = `${instructions}\n\n${flattenInputForCodex(input)}`;
-    const result = await runViaCodexCli(model, prompt, useSearch);
+    const result = await runViaCodexCli(model, prompt, useSearch, [], CODEX_DEFAULT_TIMEOUT_MS, this.subscription);
     return result;
   }
 
@@ -626,10 +678,10 @@ export class OpenAIProvider {
    * this attaches real images via `codex exec -i <file>` rather than flattening
    * them to text, so the model actually sees the rendered pages. Billed against
    * the ChatGPT plan, not the API. Independent of `authMode()` — codex reads its
-   * own `~/.codex/auth.json`, so this works even when an API key is also present.
+   * own auth file, and the child never inherits a parent API key.
    */
   async createVisionViaCodex(model: string, prompt: string, imagePaths: string[]): Promise<ProviderMessageResponse> {
-    return runViaCodexCli(model, prompt, false, imagePaths, CODEX_VISION_TIMEOUT_MS);
+    return runViaCodexCli(model, prompt, false, imagePaths, CODEX_VISION_TIMEOUT_MS, this.subscription);
   }
 }
 
@@ -664,7 +716,29 @@ function flattenInputForCodex(input: Array<{ role: 'user'; content: Array<Record
   return parts.join('\n\n');
 }
 
-async function runViaCodexCli(model: string, prompt: string, useSearch: boolean, imagePaths: string[] = [], timeoutMs: number = CODEX_DEFAULT_TIMEOUT_MS): Promise<ProviderMessageResponse> {
+/**
+ * Under a subscription policy the child gets an allowlisted environment and a
+ * private CODEX_HOME holding only the admitted ChatGPT login; outside one it
+ * still never inherits a metered-API credential.
+ */
+async function runViaCodexCli(
+  model: string, prompt: string, useSearch: boolean, imagePaths: string[] = [],
+  timeoutMs: number = CODEX_DEFAULT_TIMEOUT_MS, policy: SubscriptionPolicy | null = null,
+): Promise<ProviderMessageResponse> {
+  if (!policy) return spawnCodex(model, prompt, useSearch, imagePaths, timeoutMs, withoutPaidCredentials());
+  const home = isolatedCodexHome(policy);
+  try {
+    return await spawnCodex(model, prompt, useSearch, imagePaths, timeoutMs,
+      { ...subscriptionChildEnv(policy, 'openai'), CODEX_HOME: home.dir });
+  } finally {
+    home.cleanup();
+  }
+}
+
+async function spawnCodex(
+  model: string, prompt: string, useSearch: boolean, imagePaths: string[], timeoutMs: number,
+  env: Record<string, string>,
+): Promise<ProviderMessageResponse> {
   const outputPath = path.join(os.tmpdir(), `explainer-codex-${Date.now()}.txt`);
   const imageArgs = imagePaths.flatMap(p => ['--image', p]);
   const args = [
@@ -686,7 +760,7 @@ async function runViaCodexCli(model: string, prompt: string, useSearch: boolean,
   const stderrChunks: Buffer[] = [];
 
   await new Promise<void>((resolve, reject) => {
-    const child = spawn('codex', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn('codex', args, { stdio: ['ignore', 'pipe', 'pipe'], env });
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       reject(new Error(`codex exec timed out after ${Math.round(timeoutMs / 1000)}s (killed)`));

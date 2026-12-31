@@ -98,7 +98,7 @@ The verifier will check each of these. Failure of any one is a failure of the st
 ## Contract test
 
 - **Test file:** `tests/contract/38-one-finalise-and-repair-seam.test.ts`
-- **Assertions digest:** `sha256:b9bca881f3fcb5bafadd49a026cc457ea7e29e3f9efa1998f4db6c8faacb114a`
+- **Assertions digest:** `sha256:6697f9885b455cc5e8a3c0438c793dbd1540d9f978272f4bd1c617160c959fac`
 - **Oracle proof:** On `dev` (`8bb4372`) all 13 tests fail because `src/finalize.ts` does not exist. A throwaway reference in a detached scratch worktree (a 190-line `src/finalize.ts`, `persistArtefact` and two exports added to `src/output.ts`, `isChartIssue` added to `src/quality.ts`, `src/repair.ts` untouched) passed 13 of 13, with `npx tsc --noEmit` and `npm test` (125) green and every wave-1 contract test passing; contracts 26 to 28 fail in any scratch worktree for want of the held PDFs beside a sibling checkout, and pass in a run worktree. Ten mutations of the reference were each caught: no chart reattachment, charts in the payload, three attempts, no date stamp, no repair checkpoint, no figure checkpoint, no review routing, chart issues sent to repair, keeping the latest reply instead of the best, and skipping `checkResult`. The worktree was removed and pruned.
 
 ## Out of scope
@@ -130,3 +130,9 @@ Any edit to the frozen contract block fails the stage. The worker runs criteria 
 - **Codex (worker):** workspace-write with no network is enough; the tests write under the OS temp directory and, for contract 01, inside the worktree. If `node_modules` is missing in the run worktree, clone it from the main checkout (`cp -cR ../explainer-batch/node_modules node_modules`, an APFS clone, never a symlink). Run commands with stdin from `/dev/null`.
 - **Claude (verifier):** runs unsandboxed; still make no network calls.
 - **Both roles:** do not create `.env.local` in the run worktree.
+
+## Superseded assumptions · 2026-12-16
+
+Card 57 (90a9705) supersedes the earlier fixture assumption. The six routes previously replaced an anonymous article. They now carry the same source URL while still comparing all six results and their provider stamps. Unrelated sources remain protected by the collision tests.
+
+The original acceptance record remains in Git at `2802578`. The frozen assertions changed from `sha256:b9bca881f3fcb5bafadd49a026cc457ea7e29e3f9efa1998f4db6c8faacb114a` to `sha256:6697f9885b455cc5e8a3c0438c793dbd1540d9f978272f4bd1c617160c959fac`.

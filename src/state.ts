@@ -1,7 +1,10 @@
 import fs from 'fs';
 import path from 'path';
+import type { LedgerEntry } from './cost-ledger';
+import type { EditorialProfileName } from './editorial-profile';
 import { LlmContractError } from './llm-contract';
 import type { ProviderName } from './providers';
+import { withStateLock } from './state-v2';
 
 // Overridable so parallel runs can each use an isolated state file (avoids the
 // read-modify-write race on a single shared state.json). Defaults to the repo root.
@@ -44,12 +47,17 @@ export interface RecreateDirective {
   dataFile?: string;
 }
 
+/**
+ * Token sums count only reported tokens. Explainer rows that carry a ledger
+ * omit the money fields; rows written before the ledger, and lane rows, keep them.
+ * Lane money is reported from the lane row's ledger, not from these fields.
+ */
 export interface TokenUsage {
   input_tokens: number;
   output_tokens: number;
-  standard_cost_usd: number;
-  batch_cost_usd: number;
-  saving_usd: number;
+  standard_cost_usd?: number | null;
+  batch_cost_usd?: number | null;
+  saving_usd?: number | null;
 }
 
 export interface DetectedCitation {
@@ -71,10 +79,19 @@ export interface RequestState {
     filePath?: string;
     cachedPdfPath?: string;
   };
+  /** Lowercase SHA-256 of the local PDF bytes read when a sync run started; absent on URLs and older rows. */
+  pdfSha256?: string;
   output: string | null;
   result: 'pending' | 'succeeded' | 'errored';
   error: string | null;
   usage?: TokenUsage;
+  /**
+   * One priced entry per returned call: synthesis and repair on an explainer row,
+   * the extraction call on a lane row. Absent on rows saved before it was recorded.
+   */
+  ledger?: LedgerEntry[];
+  /** One priced entry per returned lead-figure vision call, whether or not a figure survived. */
+  vision_ledger?: LedgerEntry[];
   focusHint?: string;
   imageOverride?: {
     source_figure?: string;
@@ -88,6 +105,18 @@ export interface RequestState {
   expectedDate?: string;
   detectedCitation?: DetectedCitation;
   publishedOn?: string;
+  /** Editorial decision for a saved article; absent on rows saved before it was recorded. */
+  editorial?: 'succeeded' | 'needs_review';
+  /** Per-destination delivery of a saved article; absent on rows saved before it was recorded. */
+  destinations?: DeliveryOutcomes;
+}
+
+export type DeliveryStatus = 'written' | 'skipped' | 'failed';
+
+export interface DeliveryOutcomes {
+  output: 'written';
+  staging: DeliveryStatus;
+  mirror: DeliveryStatus;
 }
 
 export interface BatchState {
@@ -101,6 +130,12 @@ export interface BatchState {
   synthesis_batch_id?: string;
   submitted_at: string;
   status: 'processing' | 'ended';
+  /** True when the run started under an admitted subscription sync policy; absent on older and API runs. */
+  subscription_sync?: true;
+  /** Id of the run whose failed local PDFs this run retries. */
+  retryOf?: string;
+  /** First-draft preset chosen at submission; collection reads only this. Absent means legacy defaults. */
+  editorialProfile?: EditorialProfileName;
   requests: Record<string, RequestState>;
 }
 
@@ -153,26 +188,51 @@ export function writeState(state: State): void {
   fs.renameSync(tmpFile, STATE_FILE);
 }
 
+// Applies `mutate` to a fresh read and writes it back, all under the shared
+// state lock, so concurrent runs cannot interleave a read with a replacement.
+// Synchronous: never await model or network work inside it.
+function transactLegacyState(mutate: (state: State) => void): void {
+  withStateLock(STATE_FILE, () => {
+    const state = readState();
+    mutate(state);
+    writeState(state);
+  });
+}
+
 // Collectors hold a batch in memory across long awaits (repairs, synthesis).
 // Writing back their whole stale State snapshot would clobber anything other
 // runs persisted meanwhile, so merge just this batch into a fresh read.
 export function mergeBatch(batch: BatchState): void {
-  const state = readState();
-  const index = state.batches.findIndex(b => b.id === batch.id);
-  if (index >= 0) {
-    state.batches[index] = batch;
-  } else {
+  transactLegacyState(state => {
+    const index = state.batches.findIndex(b => b.id === batch.id);
+    if (index >= 0) {
+      state.batches[index] = batch;
+    } else {
+      state.batches.push(batch);
+    }
+  });
+}
+
+/**
+ * Adds a new batch only if `guard`, run against a fresh read under the same
+ * lock, does not throw; a throwing guard leaves the state file untouched.
+ */
+export function insertBatchUnder(batch: BatchState, guard: (state: State) => void): void {
+  transactLegacyState(state => {
+    guard(state);
+    if (state.batches.some(b => b.id === batch.id)) {
+      throw new Error(`Batch ${batch.id} already exists in state; refusing to replace it.`);
+    }
     state.batches.push(batch);
-  }
-  writeState(state);
+  });
 }
 
 // Same stale-snapshot concern as mergeBatch: file uploads happen between the
 // cache read and the write, so merge keys into a fresh read (ours win).
 export function mergeOpenAIFileCache(cache: NonNullable<State['openai_file_cache']>): void {
-  const state = readState();
-  state.openai_file_cache = { ...(state.openai_file_cache ?? {}), ...cache };
-  writeState(state);
+  transactLegacyState(state => {
+    state.openai_file_cache = { ...(state.openai_file_cache ?? {}), ...cache };
+  });
 }
 
 export function getLatestPendingBatchByProvider(state: State, provider: ProviderName): BatchState | undefined {

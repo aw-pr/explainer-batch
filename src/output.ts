@@ -2,13 +2,16 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { randomUUID } from 'node:crypto';
-import type { Chart, ExplainerV2, ModelOutputV2 } from '../contract/explainer-v2';
+import { isDeepStrictEqual } from 'node:util';
+import { ExplainerV2, type Chart, type ModelOutputV2 } from '../contract/explainer-v2';
 import type { FigureAsset } from './finalize';
 import { extractFigureViaVlm } from './figure-vlm';
 import { locateEmbeddedFigure } from './figure-locator/pdf-embedded';
+import { locateVectorFigure } from './figure-locator';
 import { buildFigureRequest } from './figure-locator/request';
 import { formatLabel } from './figure-locator/label';
-import { readState, type FigureCandidate } from './state';
+import type { ImageOverride } from './preprocess';
+import { readState, type FigureCandidate, type RequestState } from './state';
 import { loadDotEnv } from './env';
 
 // Fill-only .env load must run before the path consts below read process.env.
@@ -116,78 +119,75 @@ export function resolveSourcePdf(customId: string): string | null {
   return null;
 }
 
-function lookupImageOverride(customId: string): { source_figure?: string; caption?: string; alt_text?: string; pageHint?: number; forceRegionCrop?: boolean } | undefined {
-  try {
-    const state = readState();
-    // Iterate newest-first: when a paper is re-run, the most recent batch's
-    // override wins. Oldest-first would resurrect a stale figure directive
-    // from a superseded run.
-    for (let i = state.batches.length - 1; i >= 0; i--) {
-      const req = state.batches[i].requests[customId];
-      if (req?.imageOverride) return req.imageOverride;
-    }
-  } catch { /* ignore */ }
-  return undefined;
+/** The originating request's source, figure pin and page snapshot. */
+export interface FigureSourceRequest {
+  source: NonNullable<RequestState['source']>;
+  imageOverride?: ImageOverride;
+  figureCandidates?: FigureCandidate[];
+  /** Try only the single embedded image; a miss drops the figure with no region crop or vision call. */
+  embeddedOnly?: boolean;
 }
 
-/**
- * Recovers the original source URL for a URL-sourced explainer from state, so
- * the vision figure extractor can re-render the live page. Returns null for
- * local PDFs or when the request is not in state.
- */
-function resolveSourceUrl(customId: string): string | null {
-  if (!customId.startsWith('explainer-url-')) return null;
-  try {
-    const state = readState();
-    for (let i = state.batches.length - 1; i >= 0; i--) {
-      const req = state.batches[i].requests[customId];
-      if (req?.source?.url) return req.source.url;
-      if (req?.input && /^https?:\/\//i.test(req.input)) return req.input;
-    }
-  } catch { /* ignore */ }
-  return null;
+function originatingPdf(source: FigureSourceRequest['source']): string | null {
+  const pdfPath = source.kind === 'url' ? source.cachedPdfPath : source.filePath;
+  return pdfPath && fs.existsSync(pdfPath) ? pdfPath : null;
 }
 
-/**
- * Recovers the preprocess-captured DOM figure candidates for a URL-sourced
- * explainer from state, so collect can extract a figure from the persisted
- * asset URLs with no live page render. Returns undefined for local PDFs, when
- * the request predates this feature, or when the request is not in state.
- */
-function resolveFigureCandidates(customId: string): FigureCandidate[] | undefined {
-  try {
-    const state = readState();
-    for (let i = state.batches.length - 1; i >= 0; i--) {
-      const req = state.batches[i].requests[customId];
-      if (req?.figureCandidates) return req.figureCandidates;
-    }
-  } catch { /* ignore */ }
-  return undefined;
-}
+export type LocalCapture = { figure: FigureAsset } | { miss: string };
 
 /**
- * The operator's image pin wins over the model's figure request. Return bytes
- * to the seam so extraction never changes the stored article directly.
+ * Deterministic capture from an explicit local PDF: a single embedded image
+ * first, then the measured vector region of a uniquely captioned whole figure.
+ * A parseable pin wins over the article's figure request; the region step never
+ * renders the model's figure in place of an unparseable pin. The page override
+ * is only a hint, so the located page is kept. Caption and alt text each fall
+ * back to the fresh caption independently. A miss names why and tries no other
+ * route. With `embeddedOnly` the vector region step is skipped as well.
  */
-export async function locateLeadFigure(wire: ModelOutputV2, customId: string): Promise<FigureAsset | null> {
-  if (!wire.figure_request) return null;
-  const override = lookupImageOverride(customId);
-  const pdfPath = resolveSourcePdf(customId);
-  const url = pdfPath ? null : resolveSourceUrl(customId);
-  if (!pdfPath && !url) return null;
-  const snapshotCandidates = url ? resolveFigureCandidates(customId) : undefined;
-  const native = locateEmbeddedFigure(buildFigureRequest({
-    output: wire, override, source: { ...(pdfPath && { pdfPath }) },
-  }));
-  if (native) {
-    console.log(`  ✓ ${customId}: figure via pdf-embedded (p.${native.page})`);
-    return {
-      label: formatLabel(native.label),
-      caption: override?.caption ?? native.captionText!,
-      alt_text: override?.alt_text ?? native.captionText!,
-      bytes: native.bytes, page: native.page, provenance: native.provenance,
-    };
+export function captureLocalFigure(
+  output: unknown, pdfPath: string | null, override?: ImageOverride, embeddedOnly = false,
+): LocalCapture {
+  const request = buildFigureRequest({ output, override, source: { ...(pdfPath && { pdfPath }) } });
+  const unparsedPin = Boolean(override?.source_figure?.trim()) && !request.pinned;
+  const located = locateEmbeddedFigure(request) ?? (unparsedPin
+    ? { ok: false as const, reason: `"${override!.source_figure}" is not a figure label` }
+    : embeddedOnly
+      ? { ok: false as const, reason: 'embedded-only capture' }
+      : locateVectorFigure(request));
+  if (located.ok === false) {
+    return { miss: embeddedOnly
+      ? `no single embedded image (${located.reason})`
+      : `no single embedded image or bounded local figure (${located.reason})` };
   }
+  return { figure: {
+    label: formatLabel(located.label),
+    caption: override?.caption ?? located.captionText!,
+    alt_text: override?.alt_text ?? located.captionText!,
+    bytes: located.bytes, page: located.page, provenance: located.provenance,
+  } };
+}
+
+/**
+ * The operator's image pin wins over the model's figure request. Every input
+ * comes from the originating request, never from other batches sharing the
+ * ID. Return bytes to the seam so extraction never changes the stored article.
+ */
+export async function locateLeadFigure(
+  wire: ModelOutputV2, customId: string, request: FigureSourceRequest,
+): Promise<FigureAsset | null> {
+  if (!wire.figure_request) return null;
+  const override = request.imageOverride;
+  const pdfPath = originatingPdf(request.source);
+  const url = !pdfPath && request.source.kind === 'url' ? request.source.url ?? null : null;
+  if (!pdfPath && !url) return null;
+  if (request.embeddedOnly && !pdfPath) return null;
+  const snapshotCandidates = url ? request.figureCandidates : undefined;
+  const local = captureLocalFigure(wire, pdfPath, override, request.embeddedOnly);
+  if ('figure' in local) {
+    console.log(`  ✓ ${customId}: figure via ${local.figure.provenance} (p.${local.figure.page})`);
+    return local.figure;
+  }
+  if (request.embeddedOnly) return null;
   const result = await extractFigureViaVlm({
     pdfPath, url, snapshotCandidates,
     override: { ...override, source_figure: override?.source_figure ?? wire.figure_request.label },
@@ -237,6 +237,100 @@ export function dropThinCharts(charts: Chart[]): { kept: Chart[]; dropped: strin
   return { kept, dropped };
 }
 
+async function readOccupant(file: string): Promise<Buffer | null> {
+  try {
+    return await fs.promises.readFile(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function sameSource(stored: ExplainerV2['metadata']['source'], incoming: ExplainerV2['metadata']['source']): boolean {
+  return !!stored && !!incoming && stored.kind === incoming.kind && stored.ref === incoming.ref;
+}
+
+/**
+ * Refuses a save that would replace another article's JSON or figure at one
+ * destination. Existing JSON may be replaced only by an exact replay or by a
+ * refresh from the same stored source; an existing figure only by identical
+ * bytes or when that authorised JSON already references it.
+ */
+async function assertSaveOwnership(destination: string, article: ExplainerV2, figureBytes?: Buffer): Promise<void> {
+  const { slug } = article.metadata;
+  const refuse = (reason: string): never => {
+    throw new Error(`Output collision for ${slug} in ${destination}: ${reason}`);
+  };
+  let storedJson: Buffer | null;
+  try {
+    storedJson = await readOccupant(path.join(destination, `${slug}.json`));
+  } catch (error) {
+    return refuse(`existing JSON is unreadable (${(error as NodeJS.ErrnoException).code ?? 'error'})`);
+  }
+  let authorised: ExplainerV2 | null = null;
+  if (storedJson) {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(storedJson.toString('utf8'));
+    } catch {
+      return refuse('existing JSON is malformed');
+    }
+    const parsed = ExplainerV2.safeParse(raw);
+    if (!parsed.success) return refuse('existing JSON is not a stored v2 article');
+    if (parsed.data.metadata.slug !== slug) return refuse(`existing JSON records slug ${parsed.data.metadata.slug}`);
+    const replay = isDeepStrictEqual(raw, JSON.parse(JSON.stringify(article)));
+    if (!replay && !sameSource(parsed.data.metadata.source, article.metadata.source)) {
+      return refuse('existing JSON belongs to a different or unidentified source');
+    }
+    authorised = parsed.data;
+  }
+  if (!article.lead_figure) return;
+  if (!figureBytes) throw new Error('Lead figure bytes are required to persist its sidecar');
+  const { asset } = article.lead_figure;
+  let storedFigure: Buffer | null;
+  try {
+    storedFigure = await readOccupant(path.join(destination, asset));
+  } catch (error) {
+    return refuse(`existing figure ${asset} is unreadable (${(error as NodeJS.ErrnoException).code ?? 'error'})`);
+  }
+  if (!storedFigure || storedFigure.equals(figureBytes)) return;
+  if (authorised?.lead_figure?.asset !== asset) return refuse(`existing figure ${asset} is not referenced by this article's JSON`);
+}
+
+async function replaceFile(file: string, data: string | Buffer): Promise<void> {
+  const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
+  try {
+    await fs.promises.writeFile(temporary, data, { flag: 'wx' });
+    await fs.promises.rename(temporary, file);
+  } finally {
+    await fs.promises.rm(temporary, { force: true });
+  }
+}
+
+async function writeSidecar(destination: string, article: ExplainerV2, figureBytes?: Buffer): Promise<void> {
+  if (!article.lead_figure) return;
+  if (!figureBytes) throw new Error('Lead figure bytes are required to persist its sidecar');
+  const file = path.join(destination, article.lead_figure.asset);
+  await fs.promises.mkdir(path.dirname(file), { recursive: true });
+  await replaceFile(file, figureBytes);
+}
+
+/**
+ * Writes the article and its lead sidecar into one directory only, after the
+ * ownership guard, through temporary files renamed into place: sidecar first,
+ * then `<slug>.json`.
+ */
+export async function persistInDirectory(
+  directory: string, article: ExplainerV2, figureBytes?: Buffer,
+): Promise<string> {
+  const jsonPath = path.join(directory, `${article.metadata.slug}.json`);
+  await assertSaveOwnership(directory, article, figureBytes);
+  await fs.promises.mkdir(directory, { recursive: true });
+  await writeSidecar(directory, article, figureBytes);
+  await replaceFile(jsonPath, JSON.stringify(article, null, 2));
+  return jsonPath;
+}
+
 export async function persistArtefact(
   article: ExplainerV2,
   { itemKey, kind, figureBytes }: { itemKey: string; kind: 'success' | 'review'; figureBytes?: Buffer },
@@ -250,35 +344,14 @@ export async function persistArtefact(
 }> {
   const directory = kind === 'review' ? path.join(OUTPUT_DIR, 'review') : OUTPUT_DIR;
   const filename = `${article.metadata.slug}.json`;
-  const jsonPath = path.join(directory, filename);
-  const temporaryPath = path.join(directory, `.${filename}.${randomUUID()}.tmp`);
-  const writeSidecar = async (destination: string): Promise<void> => {
-    if (!article.lead_figure) return;
-    if (!figureBytes) throw new Error('Lead figure bytes are required to persist its sidecar');
-    const file = path.join(destination, article.lead_figure.asset);
-    await fs.promises.mkdir(path.dirname(file), { recursive: true });
-    const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
-    try {
-      await fs.promises.writeFile(temporary, figureBytes, { flag: 'wx' });
-      await fs.promises.rename(temporary, file);
-    } finally {
-      await fs.promises.rm(temporary, { force: true });
-    }
-  };
-  await fs.promises.mkdir(directory, { recursive: true });
-  try {
-    await writeSidecar(directory);
-    await fs.promises.writeFile(temporaryPath, JSON.stringify(article, null, 2), { encoding: 'utf8', flag: 'wx' });
-    await fs.promises.rename(temporaryPath, jsonPath);
-  } finally {
-    await fs.promises.rm(temporaryPath, { force: true });
-  }
+  const jsonPath = await persistInDirectory(directory, article, figureBytes);
 
   const copy = async (destination: string | null): Promise<'written' | 'skipped' | 'failed'> => {
     if (kind === 'review' || !destination) return 'skipped';
     try {
+      await assertSaveOwnership(destination, article, figureBytes);
       await fs.promises.mkdir(destination, { recursive: true });
-      await writeSidecar(destination);
+      await writeSidecar(destination, article, figureBytes);
       await fs.promises.copyFile(jsonPath, path.join(destination, filename));
       return 'written';
     } catch {

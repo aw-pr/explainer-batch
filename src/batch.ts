@@ -3,19 +3,26 @@ import path from 'path';
 import crypto from 'crypto';
 import type Anthropic from '@anthropic-ai/sdk';
 import {
-  readState, mergeBatch, mergeOpenAIFileCache, getBatchById, getLatestPendingBatchByProvider,
-  type BatchState, type RequestState,
+  readState, mergeBatch, insertBatchUnder, mergeOpenAIFileCache, getBatchById, getLatestPendingBatchByProvider,
+  type BatchState, type RequestState, type State,
 } from './state';
 import { buildSystemPrompt, buildUserInstruction } from './prompt';
 import { saveRawOutput, OUTPUT_DIR, locateLeadFigure } from './output';
 import { finalizeResult, type FinalizeContext } from './finalize';
-import type { NormalizedResult, TokenUsage } from './llm-contract';
+import type { ModelStatus, NormalizedResult, Route, TokenUsage } from './llm-contract';
 import { exportHtmlForJsonFiles } from './html-export';
-import { calcCost, formatUsd, BATCH_DISCOUNT } from './pricing';
+import { calcCost, formatUsd } from './pricing';
+import { costCall, knownInputTokens, summariseLedger, type LedgerEntry } from './cost-ledger';
+import { compareReturnedModel } from './batch-usage';
+import { auxiliaryCostLines } from './auxiliary-costs';
+import { observeVisionCalls, type ReturnedVisionCall } from './vision';
+import { loadModelRegistry } from './model-registry';
 import { getModelConfig, OPENAI_LANES, laneCustomId, parseLaneCustomId, type OpenAILane } from './model-config';
 import type { InputItem } from './preprocess';
 import { ClaudeProvider, OpenAIProvider, detectClaudeAuthMode, isFatalHttpError, openAIJsonSchemaFormat, type ClaudeAuthMode, type ProviderName, type ProviderMessageResponse, type ProviderBatchStatus } from './providers';
 import { wireSchema, structuredOutputEnabled } from './wire-schema';
+import { activeSubscriptionPolicy } from './sync-policy';
+import { savedEditorialProfile, selectedEditorialProfile, type EditorialProfile } from './editorial-profile';
 
 // Optional shared batch-dashboard integration. Defaults to `<repo>/jobs`;
 // override with EXPLAINER_JOBS_DIR. Job-file writes are best-effort: if the
@@ -211,7 +218,68 @@ function buildOpenAIInput(
   return content;
 }
 
-function requestToInputItem(customId: string, req: RequestState): InputItem {
+type OpenAIFileCacheEntry = NonNullable<State['openai_file_cache']>[string];
+
+function usableFileId(entry: { file_id?: unknown } | undefined): string | null {
+  const id = entry?.file_id;
+  return typeof id === 'string' && id.trim() !== '' ? id : null;
+}
+
+// Digest-keyed entries come first so a stale filename-keyed legacy entry for the
+// same bytes is only probed when nothing newer has replaced it.
+function cachedFileIdsFor(digest: string): string[] {
+  const entries = Object.entries(readState().openai_file_cache ?? {});
+  const matching = entries
+    .filter(([key, entry]) => entry?.sha256 === digest || (entry?.sha256 === undefined && key === digest))
+    .sort(([a], [b]) => Number(b === digest) - Number(a === digest));
+  return [...new Set(matching.map(([, entry]) => usableFileId(entry)).filter((id): id is string => id !== null))];
+}
+
+/**
+ * Resolves one Files API id per local PDF content digest for an API-key OpenAI run.
+ * A cached id is reused only once fileExists confirms it; a probe error propagates.
+ * Each new upload is merged into state as a single digest-keyed entry.
+ */
+async function resolveOpenAIFileIds(client: OpenAIProvider, items: InputItem[]): Promise<Map<string, string | null>> {
+  const fileIds = new Map<string, string | null>();
+  const resolvedByDigest = new Map<string, string>();
+  const probed = new Map<string, boolean>();
+  for (const item of items) {
+    if (item.isUrl) {
+      fileIds.set(item.customId, null);
+      continue;
+    }
+    const filePath = item.filePath ?? path.join(__dirname, '..', 'input', item.input);
+    const buffer = fs.readFileSync(filePath);
+    const digest = crypto.createHash('sha256').update(buffer).digest('hex');
+    let fileId = resolvedByDigest.get(digest);
+    if (fileId === undefined) {
+      for (const candidate of cachedFileIdsFor(digest)) {
+        if (!probed.has(candidate)) probed.set(candidate, await client.fileExists(candidate));
+        if (probed.get(candidate)) {
+          fileId = candidate;
+          console.log(`  ↺ Reusing OpenAI file: ${item.input} (${fileId})`);
+          break;
+        }
+      }
+    }
+    if (fileId === undefined) {
+      fileId = await client.uploadFile(buffer, path.basename(filePath), 'user_data');
+      const entry: OpenAIFileCacheEntry = {
+        file_id: fileId,
+        sha256: digest,
+        size_bytes: buffer.length,
+        updated_at: new Date().toISOString(),
+      };
+      mergeOpenAIFileCache({ [digest]: entry });
+    }
+    resolvedByDigest.set(digest, fileId);
+    fileIds.set(item.customId, fileId);
+  }
+  return fileIds;
+}
+
+export function requestToInputItem(customId: string, req: RequestState): InputItem {
   const fallbackIsUrl = /^https?:\/\//i.test(req.input);
   const source = req.source ?? (
     fallbackIsUrl
@@ -245,10 +313,16 @@ function provenanceFields(item: InputItem, expectedDate: string): Pick<RequestSt
 type CompletionMode = 'batch-api' | 'api_key' | 'claude_cli' | 'codex_cli';
 type CompletionReceipt = NormalizedResult & { provider: ProviderName; finishReason: 'stop' };
 
+function completionRoute(mode: CompletionMode): Route {
+  return mode === 'batch-api' ? 'batch-api' : mode === 'api_key' ? 'sync-api' : 'subscription-cli';
+}
+
 function reportedUsage(response: ProviderMessageResponse): TokenUsage {
+  const known = [response.inputTokens, response.outputTokens].filter(count => count !== null).length;
   return {
     in: response.inputTokens, out: response.outputTokens,
-    cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, source: 'reported',
+    cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0,
+    source: known === 2 ? 'reported' : known === 1 ? 'partial' : 'unavailable',
   };
 }
 
@@ -262,7 +336,7 @@ export function buildResultReceipt(
 ): CompletionReceipt {
   return {
     provider,
-    route: mode === 'batch-api' ? 'batch-api' : mode === 'api_key' ? 'sync-api' : 'subscription-cli',
+    route: completionRoute(mode),
     stage: 'synthesis', model, customId, attemptId: `${batchId}:${customId}`,
     finishReason: 'stop', text: response.text, usage: reportedUsage(response),
   };
@@ -289,14 +363,57 @@ function createRepairAdapter(
   };
 }
 
+type RepairCall = (instruction: string, payload: string) => Promise<ProviderMessageResponse>;
+
+interface ModelCheck {
+  returnedModel: string | null;
+  modelStatus: ModelStatus;
+}
+
+type ReturnedBatchItem = {
+  type: string;
+  text?: string;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  returnedModel?: string | null;
+  usage?: TokenUsage;
+};
+
+/**
+ * A first-draft batch result keeps the selected model on its receipt and
+ * carries the iterator's cache-aware usage; the returned model is checked
+ * against the batch's persisted selection before its synthesis call is priced.
+ */
+function firstDraftResult(
+  provider: ProviderName,
+  batchId: string,
+  customId: string,
+  model: string,
+  persistedModel: string | undefined,
+  entry: ReturnedBatchItem,
+): { receipt: CompletionReceipt; modelCheck: ModelCheck } {
+  const receipt = buildResultReceipt(provider, 'batch-api', batchId, customId, model,
+    { text: entry.text ?? '', inputTokens: entry.inputTokens ?? null, outputTokens: entry.outputTokens ?? null });
+  const returnedModel = entry.returnedModel ?? null;
+  const modelStatus = compareReturnedModel(returnedModel, persistedModel);
+  if (modelStatus !== 'matched') {
+    console.warn(`  ⚠ ${customId}: returned model ${returnedModel ?? 'unknown'} does not confirm selected ${persistedModel ?? 'unknown'}; cost left unknown.`);
+  }
+  return { receipt: entry.usage ? { ...receipt, usage: entry.usage } : receipt, modelCheck: { returnedModel, modelStatus } };
+}
+
+/** A null `repair` makes no repair call; a profile sets the style policy and figure route. */
 async function saveThroughSeam(
   receipt: CompletionReceipt,
   req: RequestState,
   expectedDate: string,
   repairModel: string,
-  repair: (instruction: string, payload: string) => Promise<ProviderMessageResponse>,
+  repair: RepairCall | null,
+  profile?: EditorialProfile,
+  modelCheck?: ModelCheck,
 ): Promise<string | null> {
   const checkpoints = new Map<string, unknown>();
+  const visionCalls: ReturnedVisionCall[] = [];
   const citation = req.detectedCitation;
   const source = requestToInputItem(receipt.customId, req).source;
   const context: FinalizeContext = {
@@ -312,27 +429,36 @@ async function saveThroughSeam(
         : { kind: 'pdf', ref: path.basename(source.filename ?? source.filePath ?? req.input) },
     },
     checkpoints: { get: key => checkpoints.get(key), put: (key, value) => { checkpoints.set(key, value); } },
-    figure: wire => locateLeadFigure(wire, receipt.customId),
-    repair: async (instruction, payload) => {
-      const response = await repair(instruction, payload);
-      return {
-        ...receipt, route: receipt.route === 'batch-api' ? 'sync-api' : receipt.route,
-        stage: 'repair', model: repairModel, text: response.text, usage: reportedUsage(response),
-      };
-    },
+    figurePin: req.imageOverride?.source_figure,
+    figure: wire => observeVisionCalls(call => { visionCalls.push(call); }, () => locateLeadFigure(wire, receipt.customId, {
+      source, imageOverride: req.imageOverride, figureCandidates: req.figureCandidates,
+      ...(profile?.figure === 'embedded-only' ? { embeddedOnly: true } : {}),
+    })),
+    ...(repair ? {
+      repair: async (instruction: string, payload: string) => {
+        const response = await repair(instruction, payload);
+        return {
+          ...receipt, route: receipt.route === 'batch-api' ? 'sync-api' as const : receipt.route,
+          stage: 'repair' as const, model: repairModel, text: response.text, usage: reportedUsage(response),
+        };
+      },
+    } : {}),
+    ...(profile ? { stylePolicy: profile.stylePolicy } : {}),
   };
-  const outcome = await finalizeResult(receipt.customId, receipt, context);
-  const repairUsage = outcome.receipts.filter(result => result.stage === 'repair').reduce((sum, result) => ({
-    text: '', inputTokens: sum.inputTokens + (result.usage.in ?? 0),
-    outputTokens: sum.outputTokens + (result.usage.out ?? 0),
-  }), { text: '', inputTokens: 0, outputTokens: 0 });
-  applyUsage(req, receipt.provider, receipt.model, receipt.usage.in ?? 0, receipt.usage.out ?? 0,
-    receipt.route === 'batch-api', repairModel, repairUsage);
+  let outcome: Awaited<ReturnType<typeof finalizeResult>>;
+  try {
+    outcome = await finalizeResult(receipt.customId, receipt, context);
+  } finally {
+    appendVisionLedger(req, priceVisionCalls(receipt.attemptId, visionCalls));
+  }
+  applyLedger(req, priceReceipts(outcome.receipts, modelCheck));
 
   if (outcome.status === 'errored') {
     req.result = 'errored';
     req.output = null;
     req.error = `${outcome.code}: ${outcome.message}`;
+    delete req.editorial;
+    delete req.destinations;
     saveRawOutput(receipt.customId, receipt.text);
     console.error(`  ✗ ${receipt.customId}: ${req.error}`);
     return null;
@@ -340,51 +466,106 @@ async function saveThroughSeam(
   req.result = 'succeeded';
   req.output = path.relative(OUTPUT_DIR, outcome.jsonPath);
   req.error = null;
+  req.editorial = outcome.status;
+  req.destinations = outcome.destinations;
   console.log(`  ✓ ${receipt.customId} → ${req.output}`);
   return outcome.status === 'succeeded' ? outcome.jsonPath : null;
 }
 
-function applyUsage(
-  req: RequestState,
-  provider: ProviderName,
-  baseModel: string,
-  baseIn: number,
-  baseOut: number,
-  baseIsBatch: boolean,
-  repairModel: string,
-  repair?: ProviderMessageResponse
-): void {
-  const baseCost = calcCost(provider, baseModel, baseIn, baseOut, baseIsBatch);
-  const repairCost = repair
-    ? calcCost(provider, repairModel, repair.inputTokens, repair.outputTokens, false)
-    : calcCost(provider, repairModel, 0, 0, false);
+function priceReceipts(receipts: readonly NormalizedResult[], modelCheck?: ModelCheck): LedgerEntry[] {
+  const registry = loadModelRegistry();
+  const at = new Date();
+  let repairs = 0;
+  return receipts.map(receipt => costCall(registry, {
+    callId: `${receipt.attemptId}:${receipt.stage === 'repair' ? `repair-${++repairs}` : receipt.stage}`,
+    attemptId: receipt.attemptId, stage: receipt.stage, provider: receipt.provider,
+    route: receipt.route, model: receipt.model, usage: receipt.usage, at,
+    ...(modelCheck && receipt.stage === 'synthesis' ? modelCheck : {}),
+  }));
+}
 
+// Each returned call is a new paid call, so ids are unique per call and a
+// re-collected request appends its fresh vision calls rather than replacing them.
+function priceVisionCalls(attemptId: string, calls: readonly ReturnedVisionCall[]): LedgerEntry[] {
+  if (calls.length === 0) return [];
+  const registry = loadModelRegistry();
+  return calls.map(call => costCall(registry, {
+    callId: `${attemptId}:vision:${crypto.randomUUID()}`,
+    attemptId, stage: 'vision', provider: call.provider,
+    route: call.route === 'api' ? 'sync-api' : 'subscription-cli',
+    model: call.model, usage: reportedUsage(call.response), at: new Date(),
+  }));
+}
+
+function appendVisionLedger(req: RequestState, entries: LedgerEntry[]): void {
+  if (entries.length === 0) return;
+  req.vision_ledger = [...(req.vision_ledger ?? []), ...entries];
+}
+
+// One returned extraction call per lane row; the id is stable per batch, so
+// replaying a batch's results replaces the receipt instead of adding one.
+function recordLaneCall(
+  req: RequestState,
+  batchId: string,
+  laneId: string,
+  mode: CompletionMode,
+  model: string,
+  response: ProviderMessageResponse,
+): void {
+  const attemptId = `${batchId}:${laneId}`;
+  const entry = costCall(loadModelRegistry(), {
+    callId: `${attemptId}:lane`, attemptId, stage: 'lane', provider: 'openai',
+    route: completionRoute(mode), model, usage: reportedUsage(response), at: new Date(),
+  });
+  req.ledger = [entry];
+  applyLaneUsage(req, model, response.inputTokens ?? 0, response.outputTokens ?? 0, mode === 'batch-api');
+}
+
+function returnedBatchResponse(entry: { type: string; text?: string; inputTokens?: number | null; outputTokens?: number | null }): ProviderMessageResponse | null {
+  if (entry.type !== 'succeeded' && entry.inputTokens === undefined && entry.outputTokens === undefined) return null;
+  return { text: entry.text ?? '', inputTokens: entry.inputTokens ?? null, outputTokens: entry.outputTokens ?? null };
+}
+
+// Replaces rather than appends: a re-collected request reprices the same call ids.
+function applyLedger(req: RequestState, ledger: LedgerEntry[]): void {
+  req.ledger = ledger;
   req.usage = {
-    input_tokens: baseIn + (repair?.inputTokens ?? 0),
-    output_tokens: baseOut + (repair?.outputTokens ?? 0),
-    standard_cost_usd: baseCost.standard_cost_usd + repairCost.standard_cost_usd,
-    batch_cost_usd: baseCost.batch_cost_usd + repairCost.batch_cost_usd,
-    saving_usd: (baseCost.standard_cost_usd + repairCost.standard_cost_usd) - (baseCost.batch_cost_usd + repairCost.batch_cost_usd),
+    input_tokens: ledger.reduce((sum, entry) => sum + knownInputTokens(entry.usage), 0),
+    output_tokens: ledger.reduce((sum, entry) => sum + (entry.usage.out ?? 0), 0),
+  };
+}
+
+function applyLaneUsage(req: RequestState, model: string, inputTokens: number, outputTokens: number, isBatch: boolean): void {
+  const cost = calcCost('openai', model, inputTokens, outputTokens, isBatch);
+  req.usage = {
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
+    standard_cost_usd: cost.standard_cost_usd,
+    batch_cost_usd: cost.batch_cost_usd,
+    saving_usd: cost.saving_usd,
   };
 }
 
 async function submitClaudeBatch(items: InputItem[]): Promise<BatchState> {
+  const profile = selectedEditorialProfile();
   const modelConfig = getModelConfig('claude');
+  const model = profile?.models.claude ?? modelConfig.batchModel;
   const client = getClaudeClient();
   const submittedAt = new Date().toISOString();
   const expectedDate = dateFromIso(submittedAt);
-  const systemPrompt = buildSystemPrompt();
+  const systemPrompt = buildSystemPrompt(profile?.prompt);
 
   const requests = items.map(item => ({
     customId: item.customId,
-    model: modelConfig.batchModel,
+    model,
     maxTokens: modelConfig.maxTokens,
     system: systemPrompt,
-    content: buildClaudeRequestContent(item, buildUserInstruction(expectedDate, item.focusHint, undefined, item.detectedCitation !== undefined)),
+    content: buildClaudeRequestContent(item, buildUserInstruction(expectedDate, item.focusHint, item.imageOverride?.source_figure, item.detectedCitation !== undefined)),
     jsonSchema: wireSchema('claude'),
+    ...(profile ? { effort: profile.effort } : {}),
   }));
 
-  console.log(`  Submitting batch of ${items.length} request(s) using ${modelConfig.batchModel}…`);
+  console.log(`  Submitting batch of ${items.length} request(s) using ${model}${profile ? ` (editorial profile ${profile.name})` : ''}…`);
   const batch = await client.createBatch(requests);
 
   console.log(`  ✓ Batch submitted: ${batch.id}`);
@@ -393,9 +574,10 @@ async function submitClaudeBatch(items: InputItem[]): Promise<BatchState> {
   return {
     id: batch.id,
     provider: 'claude',
-    model: modelConfig.batchModel,
+    model,
     submitted_at: submittedAt,
     status: 'processing',
+    ...(profile ? { editorialProfile: profile.name } : {}),
     requests: Object.fromEntries(
       items.map(item => [item.customId, {
         type: 'explainer' as const,
@@ -452,46 +634,15 @@ async function submitOpenAIBatch(items: InputItem[]): Promise<BatchState> {
     }
   }
   const authMode = client.authMode();
+  // Only an API-key single-stage batch reads the profile; lanes and local Codex keep their behaviour.
+  const profile = authMode === 'api_key' && !lanesEnabled ? selectedEditorialProfile() : undefined;
+  const synthesisModel = profile?.models.openai ?? modelConfig.synthesisModel;
   if (authMode === 'api_key') {
-    const state = readState();
-    const fileCache = state.openai_file_cache ?? {};
-    let fileCacheChanged = false;
-    const uploadedFileIds = new Map<string, string | null>();
-    for (const item of items) {
-      if (item.isUrl) {
-        uploadedFileIds.set(item.customId, null);
-        continue;
-      }
-      const filePath = item.filePath ?? path.join(__dirname, '..', 'input', item.input);
-      const buffer = fs.readFileSync(filePath);
-      const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
-      const cacheKey = item.input;
-      const cached = fileCache[cacheKey];
-
-      let fileId: string;
-      if (cached && cached.sha256 === sha256 && await client.fileExists(cached.file_id)) {
-        fileId = cached.file_id;
-        console.log(`  ↺ Reusing OpenAI file: ${item.input} (${fileId})`);
-      } else {
-        fileId = await client.uploadFile(buffer, path.basename(filePath), 'user_data');
-        const sizeBytes = fs.statSync(filePath).size;
-        fileCache[cacheKey] = {
-          file_id: fileId,
-          sha256,
-          size_bytes: sizeBytes,
-          updated_at: new Date().toISOString(),
-        };
-        fileCacheChanged = true;
-      }
-      uploadedFileIds.set(item.customId, fileId);
-    }
-    if (fileCacheChanged) {
-      mergeOpenAIFileCache(fileCache);
-    }
+    const uploadedFileIds = await resolveOpenAIFileIds(client, items);
 
     const lines: string[] = [];
     for (const item of items) {
-      const userInstruction = buildUserInstruction(expectedDate, item.focusHint, undefined, item.detectedCitation !== undefined);
+      const userInstruction = buildUserInstruction(expectedDate, item.focusHint, item.imageOverride?.source_figure, item.detectedCitation !== undefined);
       if (lanesEnabled) {
         for (const lane of OPENAI_LANES) {
           const customId = laneCustomId(item.customId, lane);
@@ -514,13 +665,14 @@ async function submitOpenAIBatch(items: InputItem[]): Promise<BatchState> {
           method: 'POST',
           url: '/v1/responses',
           body: {
-            model: modelConfig.synthesisModel,
+            model: synthesisModel,
             max_output_tokens: modelConfig.synthesisMaxTokens,
-            instructions: buildSystemPrompt(),
+            instructions: buildSystemPrompt(profile?.prompt),
             input: [{ role: 'user' as const, content: buildOpenAIInput(item, uploadedFileIds.get(item.customId) ?? null, userInstruction) }],
             ...(structuredOutputEnabled()
               ? { text: { format: openAIJsonSchemaFormat(wireSchema('openai')) } }
               : {}),
+            ...(profile ? { reasoning: { effort: profile.effort } } : {}),
           },
         }));
       }
@@ -529,7 +681,7 @@ async function submitOpenAIBatch(items: InputItem[]): Promise<BatchState> {
     if (lanesEnabled) {
       console.log(`  Submitting OpenAI lane batch: ${items.length} paper(s) × ${OPENAI_LANES.length} lanes using ${modelConfig.laneModel}…`);
     } else {
-      console.log(`  Submitting OpenAI single-stage batch: ${items.length} paper(s) using ${modelConfig.synthesisModel}…`);
+      console.log(`  Submitting OpenAI single-stage batch: ${items.length} paper(s) using ${synthesisModel}${profile ? ` (editorial profile ${profile.name})` : ''}…`);
     }
     const inputFileId = await client.uploadJsonl(lines.join('\n'));
     const batch = await client.createBatch(inputFileId);
@@ -539,11 +691,12 @@ async function submitOpenAIBatch(items: InputItem[]): Promise<BatchState> {
     return {
       id: batch.id,
       provider: 'openai',
-      model: lanesEnabled ? modelConfig.laneModel : modelConfig.synthesisModel,
+      model: lanesEnabled ? modelConfig.laneModel : synthesisModel,
       lane_model: lanesEnabled ? modelConfig.laneModel : undefined,
-      synthesis_model: modelConfig.synthesisModel,
+      synthesis_model: synthesisModel,
       submitted_at: submittedAt,
       status: 'processing',
+      ...(profile ? { editorialProfile: profile.name } : {}),
       requests,
     };
   }
@@ -592,6 +745,7 @@ async function collectClaude(batchState: BatchState): Promise<void> {
   const freshState = readState();
   const freshBatch = getBatchById(freshState, batchState.id);
   if (!freshBatch) return;
+  const profile = savedEditorialProfile(freshBatch);
   freshBatch.status = 'ended';
   const savedResults: string[] = [];
   const expectedDate = dateFromIso(freshBatch.submitted_at);
@@ -608,11 +762,15 @@ async function collectClaude(batchState: BatchState): Promise<void> {
     }
 
     try {
+      const model = freshBatch.model || modelConfig.batchModel;
+      const firstDraft = profile
+        ? firstDraftResult('claude', batchState.id, entry.customId, model, freshBatch.model, entry) : null;
       const saved = await saveThroughSeam(
-        buildResultReceipt('claude', 'batch-api', batchState.id, entry.customId, freshBatch.model || modelConfig.batchModel,
-          { text: entry.text ?? '', inputTokens: entry.inputTokens ?? 0, outputTokens: entry.outputTokens ?? 0 }),
+        firstDraft?.receipt ?? buildResultReceipt('claude', 'batch-api', batchState.id, entry.customId, model,
+          { text: entry.text ?? '', inputTokens: entry.inputTokens ?? null, outputTokens: entry.outputTokens ?? null }),
         req, expectedDate, modelConfig.repairModel,
-        createRepairAdapter(client, 'api_key', modelConfig.repairModel, modelConfig.repairMaxTokens),
+        profile ? null : createRepairAdapter(client, 'api_key', modelConfig.repairModel, modelConfig.repairMaxTokens),
+        profile, firstDraft?.modelCheck,
       );
       if (saved) savedResults.push(saved);
     } catch (error) {
@@ -639,6 +797,7 @@ async function collectOpenAI(batchState: BatchState): Promise<void> {
   const expectedDate = dateFromIso(freshBatch.submitted_at);
 
   if (!lanesPresent) {
+    const profile = savedEditorialProfile(freshBatch);
     for await (const entry of client.iterateBatchResults(batchState.id)) {
       const req = freshBatch.requests[entry.customId];
       if (!req || req.type !== 'explainer') continue;
@@ -650,11 +809,15 @@ async function collectOpenAI(batchState: BatchState): Promise<void> {
       }
 
       try {
+        const model = freshBatch.synthesis_model ?? modelConfig.synthesisModel;
+        const firstDraft = profile
+          ? firstDraftResult('openai', batchState.id, entry.customId, model, freshBatch.synthesis_model, entry) : null;
         const saved = await saveThroughSeam(
-          buildResultReceipt('openai', 'batch-api', batchState.id, entry.customId, freshBatch.synthesis_model ?? modelConfig.synthesisModel,
-            { text: entry.text ?? '', inputTokens: entry.inputTokens ?? 0, outputTokens: entry.outputTokens ?? 0 }),
+          firstDraft?.receipt ?? buildResultReceipt('openai', 'batch-api', batchState.id, entry.customId, model,
+            { text: entry.text ?? '', inputTokens: entry.inputTokens ?? null, outputTokens: entry.outputTokens ?? null }),
           req, expectedDate, modelConfig.repairModel,
-          createRepairAdapter(client, 'api_key', modelConfig.repairModel, modelConfig.repairMaxTokens),
+          profile ? null : createRepairAdapter(client, 'api_key', modelConfig.repairModel, modelConfig.repairMaxTokens),
+          profile, firstDraft?.modelCheck,
         );
         if (saved) savedResults.push(saved);
       } catch (error) {
@@ -675,6 +838,10 @@ async function collectOpenAI(batchState: BatchState): Promise<void> {
     const req = freshBatch.requests[entry.customId];
     if (!req) continue;
 
+    const laneModel = freshBatch.lane_model ?? freshBatch.model ?? modelConfig.laneModel;
+    const returned = req.type === 'lane' ? returnedBatchResponse(entry) : null;
+    if (returned) recordLaneCall(req, batchState.id, entry.customId, 'batch-api', laneModel, returned);
+
     if (entry.type === 'errored') {
       req.result = 'errored';
       req.error = entry.error ?? 'Unknown error';
@@ -683,16 +850,7 @@ async function collectOpenAI(batchState: BatchState): Promise<void> {
     }
 
     req.result = 'succeeded';
-    applyUsage(
-      req,
-      'openai',
-      freshBatch.lane_model ?? freshBatch.model ?? modelConfig.laneModel,
-      entry.inputTokens ?? 0,
-      entry.outputTokens ?? 0,
-      true,
-      modelConfig.repairModel,
-      undefined
-    );
+    if (!returned) applyLaneUsage(req, laneModel, entry.inputTokens ?? 0, entry.outputTokens ?? 0, true);
 
     const parsed = parseLaneCustomId(entry.customId);
     if (parsed) {
@@ -721,7 +879,7 @@ async function collectOpenAI(batchState: BatchState): Promise<void> {
       .map(lane => `## ${lane}\n${laneMap![lane]}`)
       .join('\n\n');
 
-    const userInstruction = buildUserInstruction(expectedDate, req.focusHint, undefined, req.detectedCitation !== undefined);
+    const userInstruction = buildUserInstruction(expectedDate, req.focusHint, req.imageOverride?.source_figure, req.detectedCitation !== undefined);
 
     synthesisLines.push(JSON.stringify({
       custom_id: customId,
@@ -777,7 +935,7 @@ async function collectOpenAI(batchState: BatchState): Promise<void> {
     try {
       const saved = await saveThroughSeam(
         buildResultReceipt('openai', 'batch-api', synthBatchId, entry.customId, synthesisModel,
-          { text: entry.text ?? '', inputTokens: entry.inputTokens ?? 0, outputTokens: entry.outputTokens ?? 0 }),
+          { text: entry.text ?? '', inputTokens: entry.inputTokens ?? null, outputTokens: entry.outputTokens ?? null }),
         req, expectedDate, modelConfig.repairModel,
         createRepairAdapter(client, 'api_key', modelConfig.repairModel, modelConfig.repairMaxTokens),
       );
@@ -809,7 +967,7 @@ async function collectOpenAILocal(batchState: BatchState): Promise<void> {
   for (const [customId, req] of Object.entries(freshBatch.requests)) {
     if (req.type !== 'explainer') continue;
     const item = requestToInputItem(customId, req);
-    const userInstruction = buildUserInstruction(expectedDate, item.focusHint, undefined, item.detectedCitation !== undefined);
+    const userInstruction = buildUserInstruction(expectedDate, item.focusHint, item.imageOverride?.source_figure, item.detectedCitation !== undefined);
 
     try {
       let synthesis: ProviderMessageResponse;
@@ -821,8 +979,11 @@ async function collectOpenAILocal(batchState: BatchState): Promise<void> {
           if (!laneReq) continue;
 
           try {
+            const laneModel = freshBatch.lane_model ?? modelConfig.laneModel;
+            // createMessage routes on the auth present now, not on the mode the batch was submitted under.
+            const laneMode = client.authMode() === 'api_key' ? 'api_key' : 'codex_cli';
             const laneResp = await client.createMessage(
-              freshBatch.lane_model ?? modelConfig.laneModel,
+              laneModel,
               modelConfig.laneMaxTokens,
               laneInstruction(lane),
               [{
@@ -834,16 +995,7 @@ async function collectOpenAILocal(batchState: BatchState): Promise<void> {
 
             laneReq.result = 'succeeded';
             laneReq.error = null;
-            applyUsage(
-              laneReq,
-              'openai',
-              freshBatch.lane_model ?? modelConfig.laneModel,
-              laneResp.inputTokens,
-              laneResp.outputTokens,
-              false,
-              modelConfig.repairModel,
-              undefined
-            );
+            recordLaneCall(laneReq, batchState.id, laneId, laneMode, laneModel, laneResp);
             laneMap[lane] = laneResp.text;
           } catch (error) {
             laneReq.result = 'errored';
@@ -910,14 +1062,15 @@ async function collectOpenAILocal(batchState: BatchState): Promise<void> {
 
 async function runClaudeSync(batchId: string, items: InputItem[]): Promise<void> {
   const modelConfig = getModelConfig('claude');
-  const authMode = detectClaudeAuthMode(true);
+  const subscriptionOnly = activeSubscriptionPolicy() !== null;
+  const authMode: ClaudeAuthMode = subscriptionOnly ? 'claude_cli' : detectClaudeAuthMode(true);
   if (authMode !== 'claude_cli') {
     throw new Error(
       'Sync mode runs only on the Claude max-plan OAuth route (CLAUDE_CODE_OAUTH_TOKEN). ' +
       'Use batch mode (drop --sync) for ANTHROPIC_API_KEY.'
     );
   }
-  const client = getClaudeClient();
+  const client = subscriptionOnly ? new ClaudeProvider() : getClaudeClient();
   const freshState = readState();
   const freshBatch = getBatchById(freshState, batchId);
   if (!freshBatch) return;
@@ -929,7 +1082,7 @@ async function runClaudeSync(batchId: string, items: InputItem[]): Promise<void>
   for (const item of items) {
     const req = freshBatch.requests[item.customId];
     if (!req) continue;
-    const userInstruction = buildUserInstruction(expectedDate, item.focusHint, undefined, item.detectedCitation !== undefined);
+    const userInstruction = buildUserInstruction(expectedDate, item.focusHint, item.imageOverride?.source_figure, item.detectedCitation !== undefined);
     try {
       const response = await client.createMessageViaCli(
         modelConfig.synthesisModel,
@@ -947,6 +1100,9 @@ async function runClaudeSync(batchId: string, items: InputItem[]): Promise<void>
       req.result = 'errored';
       req.error = error instanceof Error ? error.message : String(error);
       console.error(`  ✗ ${item.customId} — ${req.error}`);
+    } finally {
+      // Checkpoint every finished paper before the next starts; the batch stays processing.
+      mergeBatch(freshBatch);
     }
   }
 
@@ -959,52 +1115,17 @@ async function runOpenAISync(batchId: string, items: InputItem[]): Promise<void>
   const modelConfig = getModelConfig('openai');
   const client = getOpenAIClient();
   const mode = client.authMode();
+  if (activeSubscriptionPolicy() && mode !== 'codex_cli') {
+    throw new Error('The Codex ChatGPT login is no longer valid; subscription sync stops rather than using an API key. Run `codex login` and retry.');
+  }
   if (mode === 'none') {
     throw new Error('OpenAI auth not configured. Set OPENAI_API_KEY or log in with codex chatgpt auth.');
   }
 
   const lanesEnabled = useOpenAILanes();
-  const uploadedFileIds = new Map<string, string | null>();
-
-  if (mode === 'api_key') {
-    const state = readState();
-    const fileCache = state.openai_file_cache ?? {};
-    let fileCacheChanged = false;
-
-    for (const item of items) {
-      if (item.isUrl) {
-        uploadedFileIds.set(item.customId, null);
-        continue;
-      }
-      const filePath = item.filePath ?? path.join(__dirname, '..', 'input', item.input);
-      const buffer = fs.readFileSync(filePath);
-      const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
-      const cacheKey = item.input;
-      const cached = fileCache[cacheKey];
-
-      let fileId: string;
-      if (cached && cached.sha256 === sha256 && await client.fileExists(cached.file_id)) {
-        fileId = cached.file_id;
-      } else {
-        fileId = await client.uploadFile(buffer, path.basename(filePath), 'user_data');
-        const sizeBytes = fs.statSync(filePath).size;
-        fileCache[cacheKey] = {
-          file_id: fileId,
-          sha256,
-          size_bytes: sizeBytes,
-          updated_at: new Date().toISOString(),
-        };
-        fileCacheChanged = true;
-      }
-      uploadedFileIds.set(item.customId, fileId);
-    }
-
-    if (fileCacheChanged) {
-      mergeOpenAIFileCache(fileCache);
-    }
-  } else {
-    for (const item of items) uploadedFileIds.set(item.customId, null);
-  }
+  const uploadedFileIds: Map<string, string | null> = mode === 'api_key'
+    ? await resolveOpenAIFileIds(client, items)
+    : new Map(items.map(item => [item.customId, null]));
 
   const freshState = readState();
   const freshBatch = getBatchById(freshState, batchId);
@@ -1016,7 +1137,7 @@ async function runOpenAISync(batchId: string, items: InputItem[]): Promise<void>
   for (const item of items) {
     const req = freshBatch.requests[item.customId];
     if (!req) continue;
-    const userInstruction = buildUserInstruction(expectedDate, item.focusHint, undefined, item.detectedCitation !== undefined);
+    const userInstruction = buildUserInstruction(expectedDate, item.focusHint, item.imageOverride?.source_figure, item.detectedCitation !== undefined);
 
     try {
       let synthesis: ProviderMessageResponse;
@@ -1041,16 +1162,7 @@ async function runOpenAISync(batchId: string, items: InputItem[]): Promise<void>
 
             laneReq.result = 'succeeded';
             laneReq.error = null;
-            applyUsage(
-              laneReq,
-              'openai',
-              freshBatch.lane_model ?? modelConfig.laneModel,
-              laneResp.inputTokens,
-              laneResp.outputTokens,
-              false,
-              modelConfig.repairModel,
-              undefined
-            );
+            recordLaneCall(laneReq, batchId, laneId, mode, freshBatch.lane_model ?? modelConfig.laneModel, laneResp);
             laneMap[lane] = laneResp.text;
           } catch (error) {
             laneReq.result = 'errored';
@@ -1107,6 +1219,9 @@ async function runOpenAISync(batchId: string, items: InputItem[]): Promise<void>
       req.result = 'errored';
       req.error = error instanceof Error ? error.message : String(error);
       console.error(`  ✗ ${item.customId} — ${req.error}`);
+    } finally {
+      // Checkpoint every finished paper before the next starts; the batch stays processing.
+      mergeBatch(freshBatch);
     }
   }
 
@@ -1115,34 +1230,61 @@ async function runOpenAISync(batchId: string, items: InputItem[]): Promise<void>
   await exportSavedHtml(savedResults);
 }
 
-export async function runSync(provider: ProviderName, items: InputItem[]): Promise<string> {
-  const claudeModels = getModelConfig('claude');
-  const openaiModels = getModelConfig('openai');
-  const lanesEnabled = useOpenAILanes();
+export type SyncModels = Pick<BatchState, 'model' | 'lane_model' | 'synthesis_model'>;
+
+/** The models a sync run started now would record, from the current configuration. */
+export function plannedSyncModels(provider: ProviderName): SyncModels & { lanes: boolean } {
+  const lanes = provider === 'openai' && useOpenAILanes();
+  const models = getModelConfig(provider);
+  return {
+    model: lanes ? models.laneModel : models.synthesisModel,
+    lane_model: lanes ? models.laneModel : undefined,
+    synthesis_model: models.synthesisModel,
+    lanes,
+  };
+}
+
+function localPdfSha256(item: InputItem): string | undefined {
+  if (item.source.kind !== 'local_pdf' || item.base64Data === undefined) return undefined;
+  return crypto.createHash('sha256').update(Buffer.from(item.base64Data, 'base64')).digest('hex');
+}
+
+/** A retry child: recorded with retryOf, inserted only if `guard` passes under the state lock. */
+export interface SyncRetry {
+  parentId: string;
+  guard: (state: State) => void;
+}
+
+export async function runSync(provider: ProviderName, items: InputItem[], retry?: SyncRetry): Promise<string> {
+  const policy = activeSubscriptionPolicy();
+  if (policy && policy.provider !== provider) {
+    throw new Error(`Subscription sync was admitted for ${policy.provider}, not ${provider}.`);
+  }
+  const { lanes: lanesEnabled, ...models } = plannedSyncModels(provider);
   const id = `sync_${provider}_${Date.now()}`;
   const batchState: BatchState = {
     id,
     provider,
-    model: provider === 'openai'
-      ? (lanesEnabled ? openaiModels.laneModel : openaiModels.synthesisModel)
-      : claudeModels.synthesisModel,
-    lane_model: provider === 'openai' && lanesEnabled ? openaiModels.laneModel : undefined,
-    synthesis_model: provider === 'openai' ? openaiModels.synthesisModel : claudeModels.synthesisModel,
+    ...models,
     submitted_at: new Date().toISOString(),
     status: 'processing',
+    ...(policy ? { subscription_sync: true as const } : {}),
+    ...(retry ? { retryOf: retry.parentId } : {}),
     requests: {},
   };
 
   for (const item of items) {
+    const pdfSha256 = localPdfSha256(item);
     batchState.requests[item.customId] = {
       type: 'explainer',
       input: item.input,
       source: item.source,
+      ...(pdfSha256 ? { pdfSha256 } : {}),
       output: null,
       result: 'pending',
       error: null,
       // Persisted like the batch path: figure extraction reads these back
-      // from state by customId, so dropping them silently ignores .focus.md
+      // from this request, so dropping them silently ignores .focus.md
       // figure pins and DOM figure candidates on sync runs.
       focusHint: item.focusHint,
       imageOverride: item.imageOverride,
@@ -1167,7 +1309,11 @@ export async function runSync(provider: ProviderName, items: InputItem[]): Promi
     }
   }
 
-  mergeBatch(batchState);
+  if (retry) {
+    insertBatchUnder(batchState, retry.guard);
+  } else {
+    mergeBatch(batchState);
+  }
 
   if (provider === 'claude') {
     await runClaudeSync(id, items);
@@ -1181,13 +1327,40 @@ export async function runSync(provider: ProviderName, items: InputItem[]): Promi
   return id;
 }
 
+interface ScopedCost {
+  charge: number | null;
+  equivalent: number | null;
+  saving: number | null;
+  known: number;
+}
+
+// A row that recorded usage or saved an article without a ledger predates
+// receipts: its calls cost something unknown, so inclusive totals cannot be
+// stated. Rows with neither (pending, or failed before any call returned) add nothing.
+function predatesLedger(req: RequestState): boolean {
+  return req.ledger === undefined && (req.usage !== undefined || req.result === 'succeeded');
+}
+
+function explainerCost(requests: readonly RequestState[]): ScopedCost {
+  const explainers = requests.filter(req => req.type === 'explainer');
+  const summary = summariseLedger(explainers.flatMap(req => req.ledger ?? []));
+  const legacy = explainers.some(predatesLedger);
+  return {
+    charge: legacy ? null : summary.estimated_charge_usd,
+    equivalent: legacy ? null : summary.api_equivalent_usd,
+    saving: legacy ? null : summary.saving_usd,
+    known: summary.known_charge_usd,
+  };
+}
+
+function formatScopedCost(cost: ScopedCost): string {
+  const usd = (amount: number | null) => amount === null ? 'unknown' : formatUsd(amount);
+  return `Synthesis+repair charge=${usd(cost.charge)} equivalent=${usd(cost.equivalent)} `
+    + `saving=${usd(cost.saving)} known=${formatUsd(cost.known)}`;
+}
+
 function printBatchCostSummary(batch: BatchState): void {
-  const reqs = Object.values(batch.requests).filter(r => r.usage);
-  if (reqs.length === 0) return;
-  const totalBatch = reqs.reduce((s, r) => s + (r.usage?.batch_cost_usd ?? 0), 0);
-  const totalStandard = reqs.reduce((s, r) => s + (r.usage?.standard_cost_usd ?? 0), 0);
-  const totalSaving = reqs.reduce((s, r) => s + (r.usage?.saving_usd ?? 0), 0);
-  console.log(`\n  Cost: ${formatUsd(totalBatch)} (effective) — saved ${formatUsd(totalSaving)} vs standard ${formatUsd(totalStandard)} — up to ${Math.round(BATCH_DISCOUNT * 100)}% batch discount where applicable`);
+  console.log(`\n  Cost: ${formatScopedCost(explainerCost(Object.values(batch.requests)))}`);
 }
 
 export async function pollAndRetrieve(provider: ProviderName, batchId?: string): Promise<void> {
@@ -1234,6 +1407,11 @@ export async function pollAndRetrieve(provider: ProviderName, batchId?: string):
   console.log('  Done.');
 }
 
+/** Prints stored vision and lane receipt totals for the matching batches; never writes state. */
+export function printAuxiliaryCosts(providerFilter?: ProviderName): void {
+  for (const line of auxiliaryCostLines(readState().batches, providerFilter)) console.log(line);
+}
+
 export function printStatus(providerFilter?: ProviderName): void {
   const state = readState();
   if (state.batches.length === 0) {
@@ -1243,8 +1421,7 @@ export function printStatus(providerFilter?: ProviderName): void {
 
   let grandIn = 0;
   let grandOut = 0;
-  let grandBatchCost = 0;
-  let grandStdCost = 0;
+  const shownExplainers: RequestState[] = [];
   let shown = 0;
 
   for (const batch of [...state.batches].reverse()) {
@@ -1258,41 +1435,45 @@ export function printStatus(providerFilter?: ProviderName): void {
     const total = explainers.length;
     const done = explainers.filter(r => r.result === 'succeeded').length;
     const errored = explainers.filter(r => r.result === 'errored').length;
+    const ready = explainers.filter(r => r.editorial === 'succeeded').length;
+    const needsReview = explainers.filter(r => r.editorial === 'needs_review').length;
+    const editorialUnknown = explainers.filter(r => r.result === 'succeeded' && r.editorial === undefined).length;
+    const deliveryFailures = explainers.filter(r =>
+      r.destinations && Object.values(r.destinations).includes('failed')).length;
 
     const batchIn = allReqs.reduce((s, r) => s + (r.usage?.input_tokens ?? 0), 0);
     const batchOut = allReqs.reduce((s, r) => s + (r.usage?.output_tokens ?? 0), 0);
-    const batchCost = allReqs.reduce((s, r) => s + (r.usage?.batch_cost_usd ?? 0), 0);
-    const standardCost = allReqs.reduce((s, r) => s + (r.usage?.standard_cost_usd ?? 0), 0);
-    const saving = allReqs.reduce((s, r) => s + (r.usage?.saving_usd ?? 0), 0);
 
     grandIn += batchIn;
     grandOut += batchOut;
-    grandBatchCost += batchCost;
-    grandStdCost += standardCost;
+    shownExplainers.push(...explainers);
 
     console.log(`\n${batch.id}  [${batch.status}]  provider: ${provider}  model: ${batch.model ?? '?'}  submitted: ${batch.submitted_at}`);
-    console.log(`  Explainers: ${total} total, ${done} succeeded, ${errored} errored${lanes.length > 0 ? `  |  lanes: ${lanes.length}` : ''}`);
+    const editorialSummary = `${ready} ready, ${needsReview} needs_review${editorialUnknown > 0 ? `, ${editorialUnknown} unknown` : ''}`;
+    console.log(`  Explainers: ${total} total, ${done} succeeded, ${errored} errored  |  ${editorialSummary}  |  ${deliveryFailures} delivery failures${lanes.length > 0 ? `  |  lanes: ${lanes.length}` : ''}`);
 
     if (batchIn > 0) {
       console.log(`  Tokens:   ${batchIn.toLocaleString()} input + ${batchOut.toLocaleString()} output`);
-      console.log(`  Cost:     ${formatUsd(batchCost)} (effective)  |  ${formatUsd(standardCost)} (standard)  |  saved ${formatUsd(saving)}`);
     }
+    console.log(`  Cost: ${formatScopedCost(explainerCost(explainers))}`);
 
     for (const req of explainers) {
       const tag = req.result === 'succeeded' ? '✓' : req.result === 'errored' ? '✗' : '…';
       const out = req.output ? ` → ${path.basename(req.output)}` : '';
       const tokens = req.usage
-        ? `  [${req.usage.input_tokens.toLocaleString()}+${req.usage.output_tokens.toLocaleString()} tok  ${formatUsd(req.usage.batch_cost_usd)}]`
+        ? `  [${req.usage.input_tokens.toLocaleString()}+${req.usage.output_tokens.toLocaleString()} tok]`
         : '';
-      console.log(`    ${tag} ${req.input}${out}${tokens}`);
+      const outcomes = req.result === 'succeeded'
+        ? `  editorial=${req.editorial ?? 'unknown'} staging=${req.destinations?.staging ?? 'unknown'} mirror=${req.destinations?.mirror ?? 'unknown'}`
+        : '';
+      console.log(`    ${tag} ${req.input}${out}${outcomes}${tokens} ${formatScopedCost(explainerCost([req]))}`);
     }
   }
 
-  if (grandBatchCost > 0) {
-    const grandSaving = grandStdCost - grandBatchCost;
+  if (shown > 0) {
     console.log(`\n${'─'.repeat(70)}`);
     console.log(`All-time: ${grandIn.toLocaleString()} in + ${grandOut.toLocaleString()} out tokens`);
-    console.log(`          ${formatUsd(grandBatchCost)} spent (effective)  |  ${formatUsd(grandStdCost)} (standard)  |  ${formatUsd(grandSaving)} saved`);
+    console.log(`All-time cost: ${formatScopedCost(explainerCost(shownExplainers))}`);
   }
 
   if (shown === 0) {

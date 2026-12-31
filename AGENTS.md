@@ -17,10 +17,13 @@ v2 JSON defined in `contract/explainer-v2.ts`.
 Always pass `--provider` explicitly. With no flag and no `PROVIDER` env var the
 code default is `claude`.
 
+`--sync` is **subscription-only**: it never uses an API key, and there is no
+flag to make it. Omitting `--sync` selects API batch.
+
 - **OpenAI sync via Codex CLI**: `npm run process -- --provider openai --sync`.
-  Cheapest/fastest when Codex quota is available; no batch API needed. Codex
-  strips PDF content before sending (model sees upstream-extracted text only,
-  an accepted trade-off).
+  Runs on the Codex ChatGPT login (`codex login`). Cheapest/fastest when Codex
+  quota is available; no batch API needed. Codex strips PDF content before
+  sending (model sees upstream-extracted text only, an accepted trade-off).
 - **Claude max-plan sync**:
   `PROVIDER=claude EXTRA_ARGS=--sync SESSION_NAME=explainer-claude-sync npm run process:secure:tmux`.
   Uses `CLAUDE_CODE_OAUTH_TOKEN` via the Agent SDK; the wrapper fetches only the
@@ -28,10 +31,34 @@ code default is `claude`.
 - **Claude batch**: `npm run process -- --provider claude`. `ANTHROPIC_API_KEY`,
   ~1h turnaround, 50% discount.
 - **OpenAI batch**: `npm run process -- --provider openai`. `OPENAI_API_KEY`.
-- **Never run `--provider claude --sync` with an API key.** It burns API credit
-  with no batch discount. The CLI rejects mixed `CLAUDE_CODE_OAUTH_TOKEN` +
-  `ANTHROPIC_API_KEY`; use the secure tmux route so only the OAuth token is
-  present.
+
+Sync admission (`src/sync-policy.ts`) runs after `.env`/`.env.local` load and
+before preprocessing or any `state.json` write. It exits 1, naming every
+problem without printing a credential, when:
+
+- the subscription login is missing or invalid: no `CLAUDE_CODE_OAUTH_TOKEN`
+  for Claude; for OpenAI, no ChatGPT-mode Codex auth file with a non-blank
+  access token at `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`);
+- a same-provider API credential is present anywhere, alone or mixed with the
+  login: `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` for Claude;
+  `OPENAI_API_KEY` or `CODEX_API_KEY` in the shell, `.env` or `.env.local`, or
+  `OPENAI_API_KEY` inside the Codex auth file for OpenAI. Remove the key from
+  each place for sync and supply it only to batch runs;
+- a stage pins a metered route: `REPAIR_ROUTE` or `VISION_ROUTE` other than
+  `subscription-cli`, or `FIGURE_VLM_ROUTE=api`;
+- figure vision is sent to a provider without its own valid subscription
+  (`VISION_PROVIDER` / `FIGURE_VLM_PROVIDER`), or that provider also has an
+  API credential. Vision defaults to the run provider;
+- `ROUTE_PREFERENCE` or `VISION_ROUTE_PREFERENCE` omits `subscription`
+  (otherwise preferences narrow to subscription).
+
+After admission, synthesis, repair, optional OpenAI lanes, figure selection and
+verification all stay on the subscription transport. Children get an
+allowlisted environment with no API key; Codex children get a private
+`CODEX_HOME` holding only the admitted ChatGPT login, re-read per call. A key
+added mid-run is ignored. A login that changes, an exhausted quota or any
+provider failure errors that item (or drops the optional figure) and never
+switches to the API.
 
 ## Critical operational facts
 

@@ -33,20 +33,30 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-async function subscriptionLogin(file: string): Promise<Record<string, unknown>> {
-  const invalid = () => new LlmContractError('CODEX_AUTH_NOT_SUBSCRIPTION', 'A valid Codex ChatGPT login without an API key is required.');
-  let auth: unknown;
-  try { auth = JSON.parse(await fs.readFile(file, 'utf8')); }
-  catch { throw invalid(); }
+/**
+ * Returns the ChatGPT login reduced to the fields Codex needs, with the API key
+ * slot nulled, or null when the auth document is not a keyless ChatGPT login.
+ */
+export function sanitisedChatGptLogin(auth: unknown): Record<string, unknown> | null {
   if (!isRecord(auth) || auth.auth_mode !== 'chatgpt' || !isRecord(auth.tokens)
     || typeof auth.tokens.access_token !== 'string' || !auth.tokens.access_token.trim()
     || ![undefined, null, ''].includes(auth.OPENAI_API_KEY as undefined | null | string)) {
-    throw invalid();
+    return null;
   }
   return {
     OPENAI_API_KEY: null, auth_mode: auth.auth_mode, tokens: auth.tokens,
     ...(Object.hasOwn(auth, 'last_refresh') ? { last_refresh: auth.last_refresh } : {}),
   };
+}
+
+async function subscriptionLogin(file: string): Promise<Record<string, unknown>> {
+  const invalid = () => new LlmContractError('CODEX_AUTH_NOT_SUBSCRIPTION', 'A valid Codex ChatGPT login without an API key is required.');
+  let auth: unknown;
+  try { auth = JSON.parse(await fs.readFile(file, 'utf8')); }
+  catch { throw invalid(); }
+  const login = sanitisedChatGptLogin(auth);
+  if (!login) throw invalid();
+  return login;
 }
 
 async function invoke(

@@ -246,7 +246,8 @@ test('38: a clean receipt is saved, staged and mirrored as a success with no rep
 
 test('38: identical receipts from all six routes give the same canonical article', async () => {
   const finalizeResult = finalize();
-  const text = JSON.stringify(doc('routes'));
+  const wire = doc('routes');
+  const text = JSON.stringify(wire);
   const routes = [
     ['claude', 'batch-api', 'claude-opus-4-8'],
     ['claude', 'sync-api', 'claude-opus-4-8'],
@@ -260,7 +261,7 @@ test('38: identical receipts from all six routes give the same canonical article
     const outcome = await finalizeResult(
       `item-${provider}-${route}`,
       receipt(text, { provider, route, model, customId: `cid-${provider}-${route}` }),
-      ctx(),
+      ctx({ stamp: { expectedDate: EXPECTED_DATE, source: { kind: 'url', ref: wire.citation.url } } }),
     );
     assert.equal(outcome.status, 'succeeded', '38: route success');
     assert.equal(outcome.article.metadata.model, model, '38: route model');

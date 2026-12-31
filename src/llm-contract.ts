@@ -73,14 +73,28 @@ export interface BatchSnapshot {
   error?: NormalizedError;
 }
 
+/**
+ * Disjoint token counts: each reported token sits in exactly one category.
+ * Null is unknown; zero is a reported zero. The optional fields are absent on
+ * receipts that predate them and on routes that never report them.
+ */
 export interface TokenUsage {
   in: number | null;
   out: number | null;
   cacheRead: number | null;
   cacheWrite5m: number | null;
   cacheWrite1h: number | null;
+  cacheWrite30m?: number | null;
+  cacheWrite12h?: number | null;
+  /** A positive cache-write total whose TTL split was not reported. */
+  cacheWriteUnallocated?: number | null;
   source: 'reported' | 'partial' | 'unavailable';
 }
+
+/** How a returned model id compares with the model a batch persisted as its selection. */
+export type ModelStatus = 'matched' | 'unknown' | 'mismatch';
+
+export const OPTIONAL_USAGE_FIELDS = ['cacheWrite30m', 'cacheWrite12h', 'cacheWriteUnallocated'] as const;
 
 export interface NormalizedError {
   code: ErrorCode;
@@ -193,10 +207,14 @@ function checkedUsage(value: unknown): TokenUsage {
     && isTokenCount(value.cacheRead) && isTokenCount(value.cacheWrite5m)
     && isTokenCount(value.cacheWrite1h)
     && isMember(['reported', 'partial', 'unavailable'] as const, value.source)) {
-    return {
+    const usage: TokenUsage = {
       in: value.in, out: value.out, cacheRead: value.cacheRead,
       cacheWrite5m: value.cacheWrite5m, cacheWrite1h: value.cacheWrite1h, source: value.source,
     };
+    for (const field of OPTIONAL_USAGE_FIELDS) {
+      if (value[field] !== undefined) usage[field] = isTokenCount(value[field]) ? value[field] : null;
+    }
+    return usage;
   }
   return {
     in: null, out: null, cacheRead: null, cacheWrite5m: null, cacheWrite1h: null,

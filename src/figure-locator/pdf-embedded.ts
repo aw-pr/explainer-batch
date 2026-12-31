@@ -26,7 +26,7 @@ export function adjacentEmbeddedBox(caption: CaptionEntry, images: Rect[], block
   return box;
 }
 
-/** Conservative local fast path; every uncertain layout stays on the existing VLM path. */
+/** Conservative local fast path; every uncertain layout falls through to the vector region capture. */
 export function locateEmbeddedFigure(request: FigureRequest): LocatedFigure | null {
   if (!request.label || request.label.panel || request.forceRegionCrop || !request.source.pdfPath) return null;
   const pdfPath = request.source.pdfPath;
