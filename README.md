@@ -44,32 +44,9 @@
 
 ## Architecture
 
-```mermaid
-flowchart LR
-  subgraph IN["Inputs"]
-    A1["Local PDFs<br/>(input/*.pdf)"]
-    A2["Paper URLs<br/>(input/urls.txt)"]
-  end
+![How explainer-batch works: local PDFs and paper URLs are preprocessed, then sent either as a provider batch at half price or as one synchronous run. The model output is canonicalised, validated with bounded prose repair, stripped of invalid or thin charts and stamped with provenance. A valid article is written as JSON with its lead figure, and optionally rendered as website HTML. An article that still has issues goes to a review folder.](docs/images/architecture.svg)
 
-  IN --> B["Preprocess"]
-
-  B --> C{"Run mode"}
-  C -->|"batch (50% discount)"| D["Submit + poll provider batch"]
-  C -->|"--sync (fast, single)"| E["Synchronous run"]
-
-  D --> F["Canonicalise v2 wire output"]
-  E --> F
-  F --> G["Validate + bounded prose repair"]
-  G --> H["Drop invalid/thin charts + stamp provenance"]
-  H --> R(["output/&lt;slug&gt;.json"])
-
-  R -. "only if WEBSITE_REPO set" .-> S["Stage + render website HTML"]
-
-  classDef opt stroke-dasharray:4 4;
-  class S opt;
-```
-
-Claude and OpenAI are both supported as the provider; the website step (`S`) is
+Claude and OpenAI are both supported as the provider; the website step is
 entirely optional.
 
 ## Prerequisites

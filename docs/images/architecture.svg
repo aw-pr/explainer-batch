@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 470" width="1280" height="470" role="img" aria-label="How explainer-batch works: local PDFs and paper URLs are preprocessed, then sent either as a provider batch at half price or as one synchronous run. The model output is canonicalised, validated with bounded prose repair, stripped of invalid or thin charts and stamped with provenance. A valid article is written as JSON with its lead figure, and optionally rendered as website HTML. An article that still has issues goes to a review folder." font-family="'Helvetica Neue', Helvetica, Arial, sans-serif">
+<defs><marker id="head-5cc8ea" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0.8 L9 5 L0 9.2 z" fill="#5cc8ea"/></marker><marker id="head-63e99a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0.8 L9 5 L0 9.2 z" fill="#63e99a"/></marker><marker id="head-7f8ea3" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0.8 L9 5 L0 9.2 z" fill="#7f8ea3"/></marker><marker id="head-f2c776" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0.8 L9 5 L0 9.2 z" fill="#f2c776"/></marker><marker id="head-ff8a80" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0.8 L9 5 L0 9.2 z" fill="#ff8a80"/></marker></defs>
+<rect x="1" y="1" width="1278" height="468" rx="18" fill="#0f1722" stroke="#24344b"/>
+<text x="40" y="62" font-size="12.5" font-weight="700" fill="#93a3b8" text-anchor="start" letter-spacing="1.6">INPUT</text>
+<text x="262" y="62" font-size="12.5" font-weight="700" fill="#93a3b8" text-anchor="start" letter-spacing="1.6">PREPARE</text>
+<text x="454" y="62" font-size="12.5" font-weight="700" fill="#93a3b8" text-anchor="start" letter-spacing="1.6">GENERATE</text>
+<text x="726" y="62" font-size="12.5" font-weight="700" fill="#93a3b8" text-anchor="start" letter-spacing="1.6">CHECK</text>
+<text x="1040" y="62" font-size="12.5" font-weight="700" fill="#93a3b8" text-anchor="start" letter-spacing="1.6">OUTPUT</text>
+<rect x="40" y="132" width="180" height="76" rx="12" fill="#172335" stroke="#7f8ea3" stroke-width="2"/>
+<text x="130.0" y="167.0" font-size="22" font-weight="700" fill="#e6edf6" text-anchor="middle">Local PDFs</text>
+<text x="130.0" y="192.0" font-size="14" fill="#93a3b8" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">input/*.pdf</text>
+<rect x="40" y="252" width="180" height="76" rx="12" fill="#172335" stroke="#7f8ea3" stroke-width="2"/>
+<text x="130.0" y="287.0" font-size="22" font-weight="700" fill="#e6edf6" text-anchor="middle">Paper URLs</text>
+<text x="130.0" y="312.0" font-size="14" fill="#93a3b8" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">input/urls.txt</text>
+<rect x="262" y="184" width="150" height="92" rx="12" fill="#172335" stroke="#7f8ea3" stroke-width="2"/>
+<text x="337.0" y="238.0" font-size="22" font-weight="700" fill="#e6edf6" text-anchor="middle">Preprocess</text>
+<path d="M220,170 C238.0,170 238.0,214 256,214" fill="none" stroke="#7f8ea3" stroke-width="2" stroke-linecap="round" marker-end="url(#head-7f8ea3)"/>
+<path d="M220,290 C238.0,290 238.0,246 256,246" fill="none" stroke="#7f8ea3" stroke-width="2" stroke-linecap="round" marker-end="url(#head-7f8ea3)"/>
+<rect x="454" y="122" width="230" height="92" rx="12" fill="#172335" stroke="#f2c776" stroke-width="2"/>
+<text x="569.0" y="154.0" font-size="22" font-weight="700" fill="#f2c776" text-anchor="middle">Batch</text>
+<text x="569.0" y="179.0" font-size="15.5" font-weight="400" fill="#93a3b8" text-anchor="middle">provider batch API</text>
+<text x="569.0" y="201.0" font-size="15.5" font-weight="400" fill="#93a3b8" text-anchor="middle">submit, poll · 50% off</text>
+<rect x="454" y="246" width="230" height="92" rx="12" fill="#172335" stroke="#5cc8ea" stroke-width="2"/>
+<text x="569.0" y="278.0" font-size="22" font-weight="700" fill="#5cc8ea" text-anchor="middle">Sync</text>
+<text x="569.0" y="303.0" font-size="15.5" font-weight="400" fill="#93a3b8" text-anchor="middle">one run, straight away</text>
+<text x="569.0" y="325.0" font-size="15.5" font-weight="400" fill="#93a3b8" text-anchor="middle">on a subscription</text>
+<path d="M412,216 C430.0,216 430.0,168 448,168" fill="none" stroke="#f2c776" stroke-width="2" stroke-linecap="round" marker-end="url(#head-f2c776)"/>
+<path d="M412,244 C430.0,244 430.0,292 448,292" fill="none" stroke="#5cc8ea" stroke-width="2" stroke-linecap="round" marker-end="url(#head-5cc8ea)"/>
+<rect x="726" y="122" width="272" height="216" rx="12" fill="#172335" stroke="#7f8ea3" stroke-width="2"/>
+<text x="862" y="160" font-size="22" font-weight="700" fill="#e6edf6" text-anchor="middle">Normalise and check</text>
+<circle cx="752" cy="193" r="10" fill="#0f1722" stroke="#7f8ea3" stroke-width="1.5"/>
+<text x="752" y="198" font-size="12.5" font-weight="700" fill="#e6edf6" text-anchor="middle">1</text>
+<text x="772" y="198" font-size="15" font-weight="400" fill="#93a3b8" text-anchor="start">canonicalise the wire output</text>
+<circle cx="752" cy="227" r="10" fill="#0f1722" stroke="#7f8ea3" stroke-width="1.5"/>
+<text x="752" y="232" font-size="12.5" font-weight="700" fill="#e6edf6" text-anchor="middle">2</text>
+<text x="772" y="232" font-size="15" font-weight="400" fill="#93a3b8" text-anchor="start">validate, with bounded repair</text>
+<circle cx="752" cy="261" r="10" fill="#0f1722" stroke="#7f8ea3" stroke-width="1.5"/>
+<text x="752" y="266" font-size="12.5" font-weight="700" fill="#e6edf6" text-anchor="middle">3</text>
+<text x="772" y="266" font-size="15" font-weight="400" fill="#93a3b8" text-anchor="start">drop invalid or thin charts</text>
+<circle cx="752" cy="295" r="10" fill="#0f1722" stroke="#7f8ea3" stroke-width="1.5"/>
+<text x="752" y="300" font-size="12.5" font-weight="700" fill="#e6edf6" text-anchor="middle">4</text>
+<text x="772" y="300" font-size="15" font-weight="400" fill="#93a3b8" text-anchor="start">stamp provenance</text>
+<path d="M684,168 C702.0,168 702.0,216 720,216" fill="none" stroke="#f2c776" stroke-width="2" stroke-linecap="round" marker-end="url(#head-f2c776)"/>
+<path d="M684,292 C702.0,292 702.0,244 720,244" fill="none" stroke="#5cc8ea" stroke-width="2" stroke-linecap="round" marker-end="url(#head-5cc8ea)"/>
+<rect x="1040" y="100" width="200" height="92" rx="12" fill="#172335" stroke="#63e99a" stroke-width="2"/>
+<text x="1140.0" y="132.0" font-size="22" font-weight="700" fill="#63e99a" text-anchor="middle">Article JSON</text>
+<text x="1140.0" y="157.0" font-size="15.5" font-weight="400" fill="#93a3b8" text-anchor="middle">validated explainer</text>
+<text x="1140.0" y="179.0" font-size="15.5" font-weight="400" fill="#93a3b8" text-anchor="middle">with its lead figure</text>
+<rect x="1040" y="228" width="200" height="76" rx="12" fill="#172335" stroke="#7f8ea3" stroke-width="2" stroke-dasharray="7 5"/>
+<text x="1140.0" y="263.0" font-size="22" font-weight="700" fill="#e6edf6" text-anchor="middle">Website HTML</text>
+<text x="1140.0" y="288.0" font-size="15.5" font-weight="400" fill="#93a3b8" text-anchor="middle">optional</text>
+<rect x="1040" y="350" width="200" height="76" rx="12" fill="#172335" stroke="#ff8a80" stroke-width="2"/>
+<text x="1140.0" y="385.0" font-size="22" font-weight="700" fill="#ff8a80" text-anchor="middle">Review folder</text>
+<text x="1140.0" y="410.0" font-size="15.5" font-weight="400" fill="#93a3b8" text-anchor="middle">still has issues</text>
+<path d="M998,200 C1016.0,200 1016.0,146 1034,146" fill="none" stroke="#63e99a" stroke-width="2" stroke-linecap="round" marker-end="url(#head-63e99a)"/>
+<polyline points="1140,192 1140,222" fill="none" stroke="#7f8ea3" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="6 6" marker-end="url(#head-7f8ea3)"/>
+<path d="M998,300 C1016.0,300 1016.0,388 1034,388" fill="none" stroke="#ff8a80" stroke-width="2" stroke-linecap="round" marker-end="url(#head-ff8a80)"/>
+<text x="1028" y="84" font-size="13.5" fill="#93a3b8" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">output/&lt;slug&gt;.json</text>
+<text x="640" y="420" font-size="15.5" font-weight="400" fill="#93a3b8" text-anchor="middle">Claude or OpenAI as the provider. Figures come from the source document, never generated.</text>
+</svg>
